@@ -117,6 +117,8 @@ typedef struct scanner_config_ctx_s {
     uint8_t                      buzzer_level;       /* 1 = low, 2 = medium, 3 = high */
     bool                         good_read_prompt_enabled; /* beep on good read */
     bool                         startup_beep;
+    bool                         muted;              /* silent mode: all scanner sounds off,
+                                                        other sound settings are kept */
 
     /* System tab */
     scanner_baud_rate_t          baud_rate;

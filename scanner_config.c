@@ -85,6 +85,7 @@ static void after_mode(void);
 static void after_interval(void);
 static void after_lighting(void);
 static void after_aimer(void);
+static void after_mute(void);
 
 /* --- Scan --- */
 static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "" };
@@ -166,6 +167,8 @@ static const uint8_t BEEP_VAL[] = { 0x02, 0x01, 0x00 };
 /* stored as buzzer_level 1..3; the callback maps index <-> level */
 static const switch_setting_t SW_GOODBEEP = { "Beep on good read", 0x00, 0x38, 1, 0, FIELD(good_read_prompt_enabled), NULL };
 static const switch_setting_t SW_STARTUP  = { "Beep at power-on", 0xF2, 0x0D, 1, 0, FIELD(startup_beep), NULL };
+/* Silent mode (manual 6.2.2 "Close all prompts"): 01 = all sounds off, 00 = normal */
+static const switch_setting_t SW_MUTE     = { "Mute all sounds", 0xF2, 0x0C, 1, 0, FIELD(muted), after_mute };
 
 /* --- System --- */
 static const char *const BAUD_MAP[] = { "9600", "19200", "38400", "\n", "57600", "115200", "" };
@@ -1259,6 +1262,8 @@ static void switch_setting_cb(lv_event_t *e) {
 /* Widgets that depend on other settings */
 static lv_obj_t *s_grp_continuous, *s_grp_induction;
 static lv_obj_t *s_lbl_illum_desc, *s_lbl_aimer_desc, *s_sw_blink;
+static lv_obj_t *s_sound_group; /* volume and beep options, greyed out while muted */
+static lv_obj_t *s_lbl_mute_desc;
 
 static void after_mode(void) {
     if (s_lbl_mode_desc) lv_label_set_text(s_lbl_mode_desc, MODE_DESC[s_ctx->read_mode]);
@@ -1290,6 +1295,28 @@ static void after_aimer(void) {
     if (s_sw_blink) {
         if (s_ctx->aimer_mode == SCANNER_LIGHT_OFF) lv_obj_add_state(s_sw_blink, LV_STATE_DISABLED);
         else lv_obj_remove_state(s_sw_blink, LV_STATE_DISABLED);
+    }
+}
+
+/* Grey out (and lock) every control inside obj, or unlock them */
+static void set_disabled_tree(lv_obj_t *obj, bool disabled) {
+    if (disabled) lv_obj_add_state(obj, LV_STATE_DISABLED);
+    else lv_obj_remove_state(obj, LV_STATE_DISABLED);
+    uint32_t n = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < n; i++) set_disabled_tree(lv_obj_get_child(obj, (int32_t)i), disabled);
+}
+
+static void after_mute(void) {
+    /* Muting doesn't change the other settings: they're only locked, and the
+     * scanner uses them again as soon as it's unmuted */
+    if (s_sound_group) {
+        set_disabled_tree(s_sound_group, s_ctx->muted);
+        lv_obj_set_style_opa(s_sound_group, s_ctx->muted ? LV_OPA_50 : LV_OPA_COVER, 0);
+    }
+    if (s_lbl_mute_desc) {
+        lv_label_set_text(s_lbl_mute_desc, s_ctx->muted
+                          ? "The scanner is silent. Your volume and beep settings are kept for when you unmute."
+                          : "Silences every scanner sound at once, without changing the settings below.");
     }
 }
 
@@ -1355,6 +1382,7 @@ static void set_scanner_factory_defaults(scanner_config_ctx_t *ctx) {
     ctx->buzzer_level = 3;              /* high */
     ctx->good_read_prompt_enabled = true;
     ctx->startup_beep = true;
+    ctx->muted = false;
     ctx->baud_rate = SCANNER_BAUD_9600;
     ctx->setup_codes_enabled = true;
 }
@@ -1541,12 +1569,18 @@ static void build_lights_page(lv_obj_t *page) {
 }
 
 static void build_sound_page(lv_obj_t *page) {
-    lv_obj_t *card = make_section(page, "BEEP");
-    make_row(card, "Volume", NULL, false, NULL);
+    lv_obj_t *card = make_section(page, "MUTE");
+    switch_setting_row(card, &SW_MUTE, NULL);
+    s_lbl_mute_desc = desc_label(card, "");
+
+    card = make_section(page, "BEEP");
+    s_sound_group = make_group(card);
+    make_row(s_sound_group, "Volume", NULL, false, NULL);
     uint32_t vol = (s_ctx->buzzer_level >= 1 && s_ctx->buzzer_level <= 3) ? s_ctx->buzzer_level - 1u : 2u;
-    s_seg_beep = seg_create(card, BEEP_MAP, 1, vol, beep_cb);
-    switch_setting_row(card, &SW_GOODBEEP, "Turn off for silent scanning");
-    switch_setting_row(card, &SW_STARTUP, "Beep when the scanner switches on");
+    s_seg_beep = seg_create(s_sound_group, BEEP_MAP, 1, vol, beep_cb);
+    switch_setting_row(s_sound_group, &SW_GOODBEEP, "Beep each time a code is read");
+    switch_setting_row(s_sound_group, &SW_STARTUP, "Beep when the scanner switches on");
+    after_mute();
 }
 
 static void build_display_page(lv_obj_t *tab) {
@@ -1861,6 +1895,7 @@ static void reset_widget_refs(void) {
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
     s_grp_continuous = s_grp_induction = NULL;
     s_lbl_illum_desc = s_lbl_aimer_desc = s_sw_blink = NULL;
+    s_sound_group = s_lbl_mute_desc = NULL;
 }
 
 /* Resolution factor (smaller side vs 480x320) -> UI scale. A gentle curve
@@ -2024,7 +2059,7 @@ static void build_screen(int active_tab) {
 
     lv_obj_t *t_scan   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[0]), 3);
     lv_obj_t *t_lights = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 3);
-    lv_obj_t *t_sound  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 1);
+    lv_obj_t *t_sound  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 2);
     lv_obj_t *t_disp   = lv_tabview_add_tab(s_tabview, TAB_NAMES[3]); /* laid out by build_display_page */
     lv_obj_t *t_sys    = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[4]), 4);
 
@@ -2145,6 +2180,7 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     fprintf(f, "buzzer_level=%u\n", (unsigned)ctx->buzzer_level);
     fprintf(f, "good_read_prompt=%d\n", ctx->good_read_prompt_enabled);
     fprintf(f, "startup_beep=%d\n", ctx->startup_beep);
+    fprintf(f, "muted=%d\n", ctx->muted);
     fprintf(f, "baud_bps=%u\n", BAUD_BPS[ctx->baud_rate < SCANNER_BAUD_COUNT ? ctx->baud_rate : 0]);
     fprintf(f, "setup_codes=%d\n", ctx->setup_codes_enabled);
     /* Kiosk */
@@ -2195,6 +2231,7 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
         else if (!strcmp(key, "buzzer_level") && IN(1, 3)) ctx->buzzer_level = (uint8_t)n;
         else if (!strcmp(key, "good_read_prompt")) ctx->good_read_prompt_enabled = (n != 0);
         else if (!strcmp(key, "startup_beep")) ctx->startup_beep = (n != 0);
+        else if (!strcmp(key, "muted")) ctx->muted = (n != 0);
         else if (!strcmp(key, "baud_bps")) {
             static const long BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
             for (int b = 0; b < SCANNER_BAUD_COUNT; b++) if (BPS[b] == n) ctx->baud_rate = (scanner_baud_rate_t)b;
