@@ -242,6 +242,11 @@ static const font_entry_t FONTS[] = {
 };
 #define FONT_COUNT ((int)(sizeof(FONTS) / sizeof(FONTS[0])) - 1)
 
+/* Largest enabled font size, for the "enable bigger fonts" warning */
+static uint8_t largest_font_px(void) {
+    return FONT_COUNT > 0 ? FONTS[FONT_COUNT - 1].px : 14;
+}
+
 const lv_font_t *scanner_config_get_font(uint8_t px) {
     if (FONT_COUNT == 0) return LV_FONT_DEFAULT;
     const lv_font_t *best = FONTS[0].font;
@@ -313,9 +318,9 @@ static float s_scale = 1.0f;
 static int s_cols = 1;          /* card columns per page: 1 on small screens, 2-3 on wide ones */
 static int32_t s_content_w = 0; /* page width available for columns, px */
 
-#define SCALE_OPT_COUNT 4
-static const char *const SCALE_MAP[] = { "S", "M", "L", "XL", "" };
-static const uint8_t SCALE_PCT[SCALE_OPT_COUNT] = { 85, 100, 120, 140 };
+#define SCALE_OPT_COUNT 5
+static const char *const SCALE_MAP[] = { "S", "M", "L", "XL", "XXL", "" };
+static const uint8_t SCALE_PCT[SCALE_OPT_COUNT] = { 85, 100, 120, 140, 170 };
 static const lv_font_t *s_font_small;
 static const lv_font_t *s_font_body;
 static const lv_font_t *s_font_title;
@@ -356,6 +361,7 @@ static uint32_t s_picker_hex;
 
 static void build_screen(int active_tab);
 static void reset_widget_refs(void);
+static float raw_screen_scale(const scanner_config_ctx_t *ctx);
 
 /* =========================================================================
  *  Small helpers
@@ -1325,8 +1331,9 @@ static void scale_cb(lv_event_t *e) {
     if (id >= SCALE_OPT_COUNT || SCALE_PCT[id] == s_ctx->settings_scale_pct) return;
     s_ctx->settings_scale_pct = SCALE_PCT[id];
     s_dirty = true;
+    notify_style_changed();                                                   /* kiosk screen resizes too */
     build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* redraw at the new size */
-    toast_show(TOAST_OK, "Settings size: %s", SCALE_MAP[id]);
+    toast_show(TOAST_OK, "Interface size: %s", SCALE_MAP[id]);
 }
 
 /* =========================================================================
@@ -1478,13 +1485,25 @@ static void build_system_page(lv_obj_t *page) {
     lv_obj_t *b = make_button(row, LV_SYMBOL_WARNING, C_ERR, C_ON_ACCENT, factory_btn_cb, NULL);
     if (!reset_ok) lv_obj_add_state(b, LV_STATE_DISABLED);
 
-    card = make_section(page, "SETTINGS SCREEN");
-    make_row(card, "Size", "Make buttons and text in this screen bigger or smaller", false, NULL);
+    card = make_section(page, "INTERFACE");
+    make_row(card, "Size", "Buttons and text on both screens", false, NULL);
     uint32_t scale_idx = 1;
     for (uint32_t i = 0; i < SCALE_OPT_COUNT; i++) {
         if (SCALE_PCT[i] == s_ctx->settings_scale_pct) scale_idx = i;
     }
     seg_create(card, SCALE_MAP, 1, scale_idx, scale_cb);
+
+    /* Text can't grow past the largest enabled font: say so on big screens */
+    uint8_t need_px = (uint8_t)LV_MIN((int32_t)(raw_screen_scale(s_ctx) * 20.0f + 0.5f), 255);
+    if (need_px > largest_font_px() + 4) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "This screen could use %u px text, but the largest enabled font is "
+                 "%u px, so the UI is kept smaller. Enable bigger Montserrat fonts in lv_conf.h.",
+                 (unsigned)need_px, (unsigned)largest_font_px());
+        lv_obj_t *frow = make_row(card, "Fonts too small", msg, false, NULL);
+        make_badge(lv_obj_get_child(lv_obj_get_child(frow, 0), 0), "CHECK", C_WARN);
+        LV_LOG_WARN("scanner_config: %s", msg);
+    }
 
     card = make_section(page, "ABOUT");
     char about[96];
@@ -1555,8 +1574,14 @@ static void build_rail(lv_obj_t *scr, int32_t y, int32_t rail_w, int32_t rail_h)
     lv_obj_set_style_pad_row(rail, SC(8), 0);
     lv_obj_set_flex_flow(rail, LV_FLEX_FLOW_COLUMN);
 
-    /* Fixed-height buttons, smaller only if 4 of them would not fit */
+    /* Fixed-height buttons, smaller if 4 would not fit, but never smaller than
+     * their two-line label; then the rail scrolls instead */
+    int32_t line_h = lv_font_get_line_height(s_font_small);
+    int32_t min_h = 2 * line_h + SC(4) + SC(12);
     int32_t btn_h = LV_MIN(SC(72), (rail_h - 2 * SC(8) - (TAB_COUNT - 1) * SC(8)) / TAB_COUNT);
+    if (btn_h < min_h) btn_h = min_h;
+    obj_set_scrollable(rail, TAB_COUNT * btn_h + (TAB_COUNT + 1) * SC(8) > rail_h);
+    lv_obj_set_scrollbar_mode(rail, LV_SCROLLBAR_MODE_OFF);
     for (uint32_t i = 0; i < TAB_COUNT; i++) {
         lv_obj_t *btn = lv_button_create(rail);
         lv_obj_remove_style_all(btn);
@@ -1631,40 +1656,50 @@ static void reset_widget_refs(void) {
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
 }
 
-static uint32_t isqrt32(uint32_t x) {
-    uint32_t r = 0, bit = 1u << 30;
-    while (bit > x) bit >>= 2;
-    while (bit) {
-        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
-        else r >>= 1;
-        bit >>= 2;
+/* Resolution factor (smaller side vs 480x320) -> UI scale. A gentle curve
+ * (about factor^0.7): big screens get bigger UI, without making a 10" look like
+ * a stretched 3.5". No libm needed. */
+static float scale_curve(float f) {
+    static const float X[] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 5.0f, 6.0f, 8.0f };
+    static const float Y[] = { 0.62f, 1.0f, 1.33f, 1.62f, 1.90f, 2.16f, 2.40f, 2.64f, 3.09f, 3.50f, 4.29f };
+    const int n = (int)(sizeof(X) / sizeof(X[0]));
+    if (f <= X[0]) return Y[0];
+    for (int i = 1; i < n; i++) {
+        if (f <= X[i]) return Y[i - 1] + (Y[i] - Y[i - 1]) * (f - X[i - 1]) / (X[i] - X[i - 1]);
     }
-    return r;
+    return Y[n - 1];
 }
 
-/* Pixels per inch of the screen. See the header for the order of sources. */
-static float estimate_dpi(const scanner_config_ctx_t *ctx, lv_display_t *disp, int32_t w, int32_t h) {
-    float diag_px = (float)isqrt32((uint32_t)(w * w + h * h));
-    if (ctx && ctx->screen_diag_in > 0.5f) return diag_px / ctx->screen_diag_in;
-
-    int32_t dpi = disp ? lv_display_get_dpi(disp) : LV_DPI_DEF;
-    if (dpi > 0 && dpi != LV_DPI_DEF) return (float)dpi;
-
-    /* Guess for kiosk panels from 3.5" to 10" */
-    float inch;
-    if (diag_px <= 650.0f) inch = 3.5f;        /* 480x320 */
-    else if (diag_px <= 1250.0f) inch = 7.0f;  /* 800x480, 1024x600 */
-    else inch = 10.1f;                         /* 1280x800, 1920x1080, ... */
-    return diag_px / inch;
+/* Scale before limiting it to the fonts that are enabled */
+static float raw_screen_scale(const scanner_config_ctx_t *ctx) {
+    float sc;
+    if (ctx && ctx->ui_scale > 0.1f) {
+        sc = ctx->ui_scale;
+    } else {
+        lv_display_t *disp = lv_display_get_default();
+        int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+        int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
+        float fx = (float)w / 480.0f, fy = (float)h / 320.0f;
+        if (h > w) { fx = (float)w / 320.0f; fy = (float)h / 480.0f; } /* portrait */
+        sc = scale_curve(fx < fy ? fx : fy);
+    }
+    uint8_t pct = (ctx && ctx->settings_scale_pct) ? ctx->settings_scale_pct : 100;
+    sc *= (float)pct / 100.0f;
+    if (sc < 0.6f) sc = 0.6f;
+    if (sc > 6.0f) sc = 6.0f;
+    return sc;
 }
 
 float scanner_config_screen_scale(const scanner_config_ctx_t *ctx) {
-    lv_display_t *disp = lv_display_get_default();
-    int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
-    int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
-    float sc = estimate_dpi(ctx, disp, w, h) / 160.0f;
-    if (sc < 0.75f) sc = 0.75f;
-    if (sc > 4.0f) sc = 4.0f;
+    float sc = raw_screen_scale(ctx);
+    /* Don't grow boxes past what the text can follow: body text is 16 dp, so with
+     * fonts up to N px the layout stops at about N/16 (+15%). Enable bigger fonts
+     * in lv_conf.h to lift this. A fixed ctx->ui_scale is used as given. */
+    if (!(ctx && ctx->ui_scale > 0.1f)) {
+        float font_cap = (float)largest_font_px() / 16.0f * 1.15f;
+        if (font_cap < 1.0f) font_cap = 1.0f;
+        if (sc > font_cap) sc = font_cap;
+    }
     return sc;
 }
 
@@ -1678,10 +1713,7 @@ static void build_screen(int active_tab) {
     int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
 
     /* Physical scale: dp -> px, times the user's S/M/L/XL choice */
-    uint8_t pct = s_ctx->settings_scale_pct ? s_ctx->settings_scale_pct : 100;
-    s_scale = scanner_config_screen_scale(s_ctx) * ((float)pct / 100.0f);
-    if (s_scale < 0.75f) s_scale = 0.75f;
-    if (s_scale > 4.0f) s_scale = 4.0f;
+    s_scale = scanner_config_screen_scale(s_ctx); /* includes the user's S..XXL choice */
 
     /* Fonts follow the dp scale, but never go below a size that is readable on a kiosk */
     s_font_small = scanner_config_get_font((uint8_t)LV_MAX(SC(13), 12));
@@ -1692,7 +1724,7 @@ static void build_screen(int active_tab) {
     int32_t rail_w = SC(96);
     int32_t content_w = w - rail_w - 2 * PAGE_PAD;
     float content_dp = (float)content_w / s_scale;
-    s_cols = (content_dp >= 1100.0f) ? 3 : (content_dp >= 680.0f) ? 2 : 1;
+    s_cols = (content_dp >= 1100.0f) ? 3 : (content_dp >= 640.0f) ? 2 : 1;
     s_content_w = content_w;
 
     s_cfg_scr = lv_obj_create(NULL);

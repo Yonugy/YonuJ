@@ -10,20 +10,20 @@
  *   LV_USE_MSGBOX, LV_USE_LED, LV_USE_LABEL
  *   At least LV_FONT_MONTSERRAT_12 and LV_FONT_MONTSERRAT_14.
  *   Any other Montserrat size you enable (16, 20, 24, 28...) is found
- *   automatically: it is offered as a kiosk text size and used by the settings
- *   screen on large or high-density displays. Recommended: 12 14 16 20 24 28,
- *   plus 36 and 48 for 7" and 10" screens, so the scanned code can be shown large.
+ *   automatically and used when the screen is big.
+ *   IMPORTANT for big screens: text can only be as big as the largest font you
+ *   enable. Enable these so text grows with the screen:
+ *     12 14 16 18 20 22 24 28 32 36 40 48
+ *   (System tab shows a warning when a bigger font is needed than is enabled.)
  *
- * Screen sizes (3.5" to 10"):
- *   Sizes are based on the physical size of the screen, not its resolution, so a
- *   button is about the same size under your finger on every display
- *   (touch targets are at least ~7.5 mm). Wide screens show cards side by side
- *   instead of stretching them. The physical size is found from, in order:
- *     1. ctx->screen_diag_in, if you set it (e.g. 3.5f, 7.0f, 10.1f)
- *     2. lv_display_set_dpi(), if you set it to something other than LV_DPI_DEF
- *     3. a guess from the resolution (480x320 = 3.5", 800x480 and 1024x600 = 7",
- *        bigger = 10.1")
- *   The user can also pick S / M / L / XL on the System tab.
+ * Screen sizes:
+ *   The UI grows with the screen resolution on a gentle curve, so a big screen,
+ *   which people view from further away, gets bigger buttons and text:
+ *     480x320 = x1.0   800x480 = x1.3   1024x600 = x1.55
+ *     1280x800 = x1.9  1920x1080 = x2.3
+ *   Wide screens also show cards side by side.
+ *   The user can make everything smaller or bigger (S / M / L / XL / XXL) on the
+ *   System tab. To force a scale yourself, set ctx->ui_scale (e.g. 2.0f).
  */
 
 #include "lvgl/lvgl.h"
@@ -111,8 +111,9 @@ typedef struct scanner_config_ctx_s {
     uint32_t           result_hold_ms;            /* 0 = keep the result until the next scan */
 
     /* Settings screen sizing */
-    float   screen_diag_in;       /* physical diagonal in inches, 0 = detect automatically */
-    uint8_t settings_scale_pct;   /* user size choice: 85 (S), 100 (M), 120 (L), 140 (XL) */
+    float   ui_scale;             /* 0 = automatic from resolution; or a fixed scale, e.g. 2.0f */
+    uint8_t settings_scale_pct;   /* user size choice for both screens: 85 (S), 100 (M),
+                                     120 (L), 140 (XL), 170 (XXL) */
 
     /* Called when a display setting changes (live) and when the settings screen closes. */
     scanner_config_cb_t on_style_changed;
@@ -134,7 +135,7 @@ void scanner_config_notify_scan(const char *barcode);
 /* Largest enabled Montserrat font that is <= px (or the smallest one enabled). */
 const lv_font_t *scanner_config_get_font(uint8_t px);
 
-/* px per dp for this display (physical size, see "Screen sizes" above).
+/* px per dp for this display, including the user's size choice (see "Screen sizes" above).
  * Use it to size your own screens: px = dp * scanner_config_screen_scale(ctx). */
 float scanner_config_screen_scale(const scanner_config_ctx_t *ctx);
 

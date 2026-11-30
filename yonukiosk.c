@@ -100,7 +100,9 @@ static const lv_font_t * font_dp(int32_t dp) {
     return scanner_config_get_font((uint8_t)LV_MIN(K(dp), 255));
 }
 
-/* Pick the biggest font that fits the code in the card (long codes wrap, then shrink) */
+/* Pick the biggest font that fits the code in the card (long codes wrap, then shrink).
+ * When even the largest enabled font leaves lots of room (big screens), the label
+ * is zoomed up to 2.5x so the code still fills the card. */
 static void fit_code_font(void) {
     if (!lbl_code || !card_code) return;
     lv_obj_update_layout(card_code);
@@ -108,9 +110,37 @@ static void fit_code_font(void) {
     int32_t max_h = lv_obj_get_content_height(card_code) - K(96); /* leave room for caption + hint */
     if (max_h < K(24)) max_h = K(24);
     uint8_t size_dp = scanner_cfg_ctx.ui_style.text_size_px;
-    int32_t want = size_dp ? K(size_dp) : 255;                   /* 0 = Auto: biggest that fits */
+    int32_t want = size_dp ? K(size_dp) : 10000;                 /* 0 = Auto: biggest that fits */
     if (kiosk_state != KIOSK_SCANNED) want = LV_MIN(want, K(28)); /* placeholder text stays modest */
-    lv_obj_set_style_text_font(lbl_code, scanner_config_fit_font(lv_label_get_text(lbl_code), want, max_w, max_h), 0);
+
+    const char * txt = lv_label_get_text(lbl_code);
+    const lv_font_t * font = scanner_config_fit_font(txt, LV_MIN(want, 255), max_w, max_h);
+    lv_obj_set_style_text_font(lbl_code, font, 0);
+
+    /* Reset any zoom from the previous code */
+    lv_obj_set_width(lbl_code, lv_pct(100));
+    lv_obj_set_style_transform_scale(lbl_code, LV_SCALE_NONE, 0);
+    lv_obj_set_style_pad_ver(lbl_code, 0, 0);
+
+    /* Zoom only a single-line code, and only past the largest font */
+    lv_point_t sz;
+    lv_text_get_size(&sz, txt, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t font_px = lv_font_get_line_height(font);
+    if (sz.x <= 0 || sz.y <= 0 || sz.x > max_w || want <= font_px) return;
+    float zoom = (float)max_w * 0.9f / (float)sz.x;
+    float zh = (float)max_h / (float)sz.y;
+    float zw = (float)want / (float)font_px;
+    if (zh < zoom) zoom = zh;
+    if (zw < zoom) zoom = zw;
+    if (zoom > 2.5f) zoom = 2.5f;
+    if (zoom < 1.1f) return;
+
+    lv_obj_set_width(lbl_code, LV_SIZE_CONTENT);
+    lv_obj_set_style_transform_pivot_x(lbl_code, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(lbl_code, lv_pct(50), 0);
+    lv_obj_set_style_transform_scale(lbl_code, (int32_t)(zoom * LV_SCALE_NONE), 0);
+    /* Zoom doesn't change layout size, so pad the label to keep space for the bigger text */
+    lv_obj_set_style_pad_ver(lbl_code, (int32_t)((float)sz.y * (zoom - 1.0f) / 2.0f) + 1, 0);
 }
 
 /* Apply colours and text for the current state */
@@ -178,8 +208,17 @@ static void yonukiosk_apply_display_config(void) {
 }
 
 /* Called by the settings screen when a display setting changes, and when it closes */
+static void kiosk_build_ui(void);
+static void hold_bar_stop(void);
+
 static void on_cfg_style_changed(scanner_config_ctx_t * ctx) {
-    LV_UNUSED(ctx);
+    /* Interface size changed: rebuild the layout. Otherwise just restyle. */
+    float k = scanner_config_screen_scale(ctx);
+    if (main_screen && (k > ui_k + 0.01f || k < ui_k - 0.01f)) {
+        hold_bar_stop();
+        kiosk_build_ui();
+        return;
+    }
     yonukiosk_apply_display_config();
 }
 
@@ -479,30 +518,21 @@ static void setup_serial(const char * port_path) {
     tcsetattr(serial_fd, TCSANOW, &tty);
 }
 
-void yonukiosk_init(const char *port_path, bool touch_mode) {
-    LV_UNUSED(touch_mode);
-
-    init_tty_graphics("/dev/tty2");
-    setup_serial(port_path);
-    scanner_config_init(&scanner_cfg_ctx, serial_fd); /* also loads saved settings */
-    scanner_cfg_ctx.on_style_changed = on_cfg_style_changed;
-
-    /* Physical screen size in inches, used to size everything (0 = guess from resolution).
-     * Add your other panels here so they don't rely on the guess. */
-    if (is_mpi3511_display()) scanner_cfg_ctx.screen_diag_in = 3.5f;
-
+/* Build the kiosk screen for the current size. Called at start, and again
+ * when the interface size changes in Settings. */
+static void kiosk_build_ui(void) {
     lv_display_t * disp = lv_display_get_default();
     int32_t hor_res = disp ? lv_display_get_horizontal_resolution(disp) : 480;
     int32_t ver_res = disp ? lv_display_get_vertical_resolution(disp) : 320;
 
-    /* Physical scale (px per dp), shared with the settings screen */
+    /* Scale (px per dp), shared with the settings screen: grows with the screen */
     ui_k = scanner_config_screen_scale(&scanner_cfg_ctx);
     float w_dp = (float)hor_res / ui_k;
     float h_dp = (float)ver_res / ui_k;
     bool narrow = w_dp < 600.0f;  /* e.g. 3.5" landscape or any portrait screen */
     bool short_scr = h_dp < 400.0f;
 
-    main_screen = lv_screen_active();
+    lv_obj_clean(main_screen); /* start from scratch when rebuilding at a new size */
     lv_obj_set_scrollable(main_screen, false);
     lv_obj_set_style_pad_all(main_screen, 0, 0);
 
@@ -591,8 +621,22 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     lv_obj_set_style_bg_opa(hold_bar, LV_OPA_10, LV_PART_MAIN);
     kiosk_set_hidden(hold_bar, true);
 
+    yonukiosk_apply_display_config();
+}
+
+void yonukiosk_init(const char *port_path, bool touch_mode) {
+    LV_UNUSED(touch_mode);
+
+    init_tty_graphics("/dev/tty2");
+    setup_serial(port_path);
+    scanner_config_init(&scanner_cfg_ctx, serial_fd); /* also loads saved settings */
+    scanner_cfg_ctx.on_style_changed = on_cfg_style_changed;
+
     snprintf(offline_port, sizeof(offline_port), "%s", port_path ? port_path : "serial port");
     kiosk_state = (serial_fd >= 0) ? KIOSK_IDLE : KIOSK_OFFLINE;
+
+    main_screen = lv_screen_active();
+    kiosk_build_ui();
 
     if (is_mpi3511_display()) {
         lv_indev_t * indev = lv_indev_get_next(NULL);
