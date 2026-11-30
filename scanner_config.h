@@ -140,6 +140,8 @@ typedef struct scanner_config_ctx_s {
 
 /* Fill ctx with defaults, then load SCANNER_CONFIG_FILE if it exists. */
 void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd);
+/* Tell the settings module the port was closed (-1) or (re)opened. On a new port
+ * it applies the saved baud rate to the host side and reads the scanner's settings. */
 void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd);
 
 /* Open the settings screen. Back returns to parent_scr. */
@@ -180,6 +182,23 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path);
  * Note: the GM69 manual names PARAM_REQUEST but doesn't print its format; the
  * standard SSI format is used ([len] C7 04 00 [params] [checksum]). */
 size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t len, size_t cap);
+
+/* ---- Detecting a disconnected or silent scanner ----
+ * Call scanner_config_link_check() about once a second. It returns:
+ *   SCANNER_LINK_DISCONNECTED  no serial port (ctx->serial_fd < 0)
+ *   SCANNER_LINK_NO_RESPONSE   port is open but the scanner stopped answering
+ *                              (wired UART unplugged, scanner without power)
+ *   SCANNER_LINK_OK            otherwise
+ * After 5 s without any data from the scanner it sends a small parameter
+ * request and expects an answer within ~2 s. This check only starts once the
+ * scanner has answered at least once, so a scanner that never answers
+ * requests is not reported as silent. */
+typedef enum {
+    SCANNER_LINK_OK = 0,
+    SCANNER_LINK_NO_RESPONSE,
+    SCANNER_LINK_DISCONNECTED
+} scanner_link_t;
+scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx);
 
 /* Ask the scanner for its current settings (also done by scanner_config_init()
  * and when the settings screen opens). */

@@ -11,6 +11,7 @@
 #include <linux/kd.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <xf86drm.h>
 #include "scanner_config.h"
 
@@ -39,10 +40,11 @@ static lv_timer_t * clear_code_timer = NULL;
 static float ui_k = 1.0f;
 #define K(v) ((int32_t)((v) * ui_k + 0.5f))
 
-typedef enum { KIOSK_IDLE, KIOSK_SCANNED, KIOSK_OFFLINE } kiosk_state_t;
+typedef enum { KIOSK_IDLE, KIOSK_SCANNED, KIOSK_OFFLINE, KIOSK_NO_RESPONSE } kiosk_state_t;
 static kiosk_state_t kiosk_state = KIOSK_IDLE;
 static char last_code[128];
-static char offline_port[64];
+static char offline_port[64];   /* serial port path, also used to reconnect */
+static bool scanner_silent = false; /* port open, but the scanner stopped answering */
 
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
@@ -164,9 +166,15 @@ static void render_state(void) {
             break;
         }
         case KIOSK_OFFLINE:
-            lv_label_set_text(lbl_caption, "SCANNER OFFLINE");
+            lv_label_set_text(lbl_caption, "SCANNER DISCONNECTED");
             lv_label_set_text(lbl_code, "Not connected");
-            lv_label_set_text_fmt(lbl_hint, "Could not open %s", offline_port);
+            lv_label_set_text_fmt(lbl_hint, "Plug the scanner in (%s). It reconnects by itself.", offline_port);
+            caption_hex = border_hex = COLOR_ERR;
+            break;
+        case KIOSK_NO_RESPONSE:
+            lv_label_set_text(lbl_caption, "SCANNER NOT RESPONDING");
+            lv_label_set_text(lbl_code, "No response");
+            lv_label_set_text(lbl_hint, "Check the scanner's cable and power.");
             caption_hex = border_hex = COLOR_ERR;
             break;
         case KIOSK_IDLE:
@@ -183,9 +191,9 @@ static void render_state(void) {
     lv_obj_set_style_text_color(lbl_hint, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_text_opa(lbl_hint, LV_OPA_60, 0);
 
-    bool online = serial_fd >= 0;
+    bool online = serial_fd >= 0 && !scanner_silent;
     lv_led_set_color(status_led, lv_color_hex(online ? COLOR_OK : COLOR_ERR));
-    lv_label_set_text(lbl_status, online ? "Scanner ready" : "Scanner offline");
+    lv_label_set_text(lbl_status, serial_fd < 0 ? "Scanner disconnected" : scanner_silent ? "No response" : "Scanner ready");
 
     fit_code_font();
 }
@@ -234,7 +242,7 @@ static void hold_bar_stop(void) {
 }
 
 static void reset_code_display(void) {
-    kiosk_state = (serial_fd >= 0) ? KIOSK_IDLE : KIOSK_OFFLINE;
+    kiosk_state = (serial_fd < 0) ? KIOSK_OFFLINE : scanner_silent ? KIOSK_NO_RESPONSE : KIOSK_IDLE;
     hold_bar_stop();
     render_state();
 }
@@ -462,6 +470,42 @@ void cleanup_tty_graphics(void) {
 //     }
 // }
 
+static void setup_serial(const char * port_path);
+
+/* The scanner was unplugged: close the port and show it */
+static void serial_lost(void) {
+    if (serial_fd >= 0) close(serial_fd);
+    serial_fd = -1;
+    rx_index = 0;
+    scanner_silent = false;
+    scanner_config_set_serial_fd(&scanner_cfg_ctx, -1);
+    if (clear_code_timer) { lv_timer_delete(clear_code_timer); clear_code_timer = NULL; }
+    reset_code_display();
+}
+
+/* Once a second: reconnect when the port comes back, notice when it disappears,
+ * and notice when the scanner stops answering (wired link, no power) */
+static void link_monitor_timer(lv_timer_t * timer) {
+    LV_UNUSED(timer);
+    if (serial_fd < 0) {
+        if (access(offline_port, F_OK) != 0) return;   /* still unplugged */
+        setup_serial(offline_port);
+        if (serial_fd < 0) return;
+        scanner_config_set_serial_fd(&scanner_cfg_ctx, serial_fd); /* baud rate + re-read settings */
+        reset_code_display();
+        return;
+    }
+    if (access(offline_port, F_OK) != 0) {              /* port node removed (USB unplugged) */
+        serial_lost();
+        return;
+    }
+    bool silent = scanner_config_link_check(&scanner_cfg_ctx) == SCANNER_LINK_NO_RESPONSE;
+    if (silent != scanner_silent) {
+        scanner_silent = silent;
+        if (silent || kiosk_state == KIOSK_NO_RESPONSE) reset_code_display(); /* keep a shown result when it recovers */
+    }
+}
+
 // Periodic timer to poll bytes from the hardware serial port
 static void serial_poll_timer(lv_timer_t * timer) {
     LV_UNUSED(timer);
@@ -469,6 +513,12 @@ static void serial_poll_timer(lv_timer_t * timer) {
 
     uint8_t temp_buf[160];
     int n = read(serial_fd, temp_buf, 64);
+    /* Unplugged: read() fails (EIO/ENODEV), or returns 0 = hang-up (VMIN is 1, so
+     * "no data yet" is EAGAIN, never 0) */
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        serial_lost();
+        return;
+    }
     if (n < 0) n = 0;
     /* Take out the scanner's own replies (ACK/NAK, current settings): only barcode
      * bytes are left. Called even with no new bytes so timeouts are handled. */
@@ -500,7 +550,9 @@ static void serial_poll_timer(lv_timer_t * timer) {
 static void setup_serial(const char * port_path) {
     serial_fd = open(port_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (serial_fd < 0) {
-        perror("Error opening serial port");
+        static bool reported = false; /* print once, not on every reconnect attempt */
+        if (!reported) perror("Error opening serial port");
+        reported = true;
         return;
     }
 
@@ -519,6 +571,8 @@ static void setup_serial(const char * port_path) {
     tty.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     tty.c_oflag &= ~OPOST;
     tty.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tty.c_cc[VMIN] = 1;  /* with O_NONBLOCK: no data = EAGAIN, so read() == 0 only means hang-up */
+    tty.c_cc[VTIME] = 0;
 
     tcsetattr(serial_fd, TCSANOW, &tty);
 }
@@ -656,4 +710,5 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
 
     yonukiosk_apply_display_config();
     lv_timer_create(serial_poll_timer, 100, NULL);
+    lv_timer_create(link_monitor_timer, 1000, NULL);
 }

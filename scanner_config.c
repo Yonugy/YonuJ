@@ -664,6 +664,12 @@ static sync_state_t s_sync = SYNC_IDLE;
 static lv_timer_t *s_sync_timeout = NULL;
 static lv_timer_t *s_sync_refresh = NULL;
 static int s_sync_values = 0;            /* values received in this round */
+static uint32_t s_last_rx_tick = 0;       /* when the scanner last sent anything */
+static bool s_ever_replied = false;       /* has it ever answered a request (ACK or values)? */
+static bool s_probe_pending = false;      /* "are you there?" request sent, waiting */
+static uint32_t s_probe_tick = 0;
+static bool s_quiet_log = false;          /* don't print probe traffic */
+static scanner_link_t s_link = SCANNER_LINK_OK;
 static uint8_t s_rx_acc[96];              /* bytes held back between filter calls */
 static size_t s_rx_acc_len = 0;
 static uint32_t s_rx_acc_tick = 0;
@@ -673,6 +679,7 @@ static void field_set(size_t off, size_t size, int v);
 
 static void log_bytes(const char *what, const uint8_t *b, size_t n) {
 #if SCANNER_CONFIG_LOG_SYNC
+    if (s_quiet_log) return;
     fprintf(stderr, "[scanner] %s:", what);
     for (size_t i = 0; i < n; i++) fprintf(stderr, " %02X", b[i]);
     fprintf(stderr, "\n");
@@ -735,8 +742,10 @@ static void sync_refresh_cb(lv_timer_t *t) {
 /* One complete, checksum-valid frame from the scanner */
 static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) {
     uint8_t op = f[1];
+    if (op == 0xC6 || op == 0xD0) s_ever_replied = true; /* it answers: the silence check can be used */
     if (op == 0xC6 && f[2] == 0x00 && n >= 7) { /* PARAM_SEND from the scanner: current values */
         log_bytes("reply", f, n);
+        scanner_config_ctx_t before = *ctx;
         /* After length, opcode, source, status and beep come [prefix] param value ... */
         size_t k = 5, end = n - 2;
         while (k < end) {
@@ -751,15 +760,19 @@ static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) 
         static const uint8_t ACK[] = { 0x04, 0xD0, 0x04, 0x00, 0xFF, 0x28 };
         if (ctx->serial_fd >= 0) { ssize_t w = write(ctx->serial_fd, ACK, sizeof(ACK)); LV_UNUSED(w); }
 
-        if (s_sync == SYNC_WAITING && s_sync_values > 0) {
+        bool asked = (s_sync == SYNC_WAITING);
+        if (asked && s_sync_values > 0) {
             s_sync = SYNC_DONE;
             if (s_sync_timeout) { lv_timer_delete(s_sync_timeout); s_sync_timeout = NULL; }
         }
-        /* Redraw once the burst of replies is over */
-        if (s_sync_refresh) lv_timer_reset(s_sync_refresh);
-        else {
-            s_sync_refresh = lv_timer_create(sync_refresh_cb, 200, NULL);
-            lv_timer_set_repeat_count(s_sync_refresh, 1);
+        /* Redraw once the burst of replies is over, but only if a read was asked
+         * for or a value really changed (not for every "are you there?" answer) */
+        if (asked || memcmp(&before, ctx, sizeof(before)) != 0) {
+            if (s_sync_refresh) lv_timer_reset(s_sync_refresh);
+            else {
+                s_sync_refresh = lv_timer_create(sync_refresh_cb, 200, NULL);
+                lv_timer_set_repeat_count(s_sync_refresh, 1);
+            }
         }
         update_conn_labels();
     } else if (op == 0xD1) {
@@ -774,6 +787,7 @@ static bool is_ssi_opcode(uint8_t op) {
 
 size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t len, size_t cap) {
     if (!ctx || !buf) return 0;
+    if (len > 0) s_last_rx_tick = lv_tick_get(); /* any byte means the scanner is there */
     /* Join with bytes held back from last time */
     uint8_t work[sizeof(s_rx_acc) + 256];
     size_t wn = 0;
@@ -842,6 +856,44 @@ static void send_request(scanner_config_ctx_t *ctx, const uint8_t *params, size_
     LV_UNUSED(w);
     tcdrain(ctx->serial_fd);
     usleep(30000);
+}
+
+/* "Are you there?": ask for one parameter (read mode). Any reply counts. */
+static void send_probe(scanner_config_ctx_t *ctx) {
+    static const uint8_t WAKE = 0x00, PARAM[] = { 0x8A };
+    ssize_t w = write(ctx->serial_fd, &WAKE, 1); /* the scanner may be asleep between reads */
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(50000);
+    s_quiet_log = true;
+    send_request(ctx, PARAM, sizeof(PARAM));
+    s_quiet_log = false;
+}
+
+scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx) {
+    scanner_link_t prev = s_link;
+    if (!ctx || ctx->serial_fd < 0) {
+        s_link = SCANNER_LINK_DISCONNECTED;
+    } else if (!s_ever_replied || lv_tick_elaps(s_last_rx_tick) < 5000) {
+        s_link = SCANNER_LINK_OK;       /* heard from it recently (or can't check) */
+        s_probe_pending = false;
+    } else if (!s_probe_pending) {
+        send_probe(ctx);                /* quiet for 5 s: ask */
+        s_probe_pending = true;
+        s_probe_tick = lv_tick_get();
+    } else if (lv_tick_elaps(s_probe_tick) > 2000) {
+        s_link = SCANNER_LINK_NO_RESPONSE; /* no answer: keep asking every ~2 s */
+        send_probe(ctx);
+        s_probe_tick = lv_tick_get();
+    }
+    if (s_link != prev) {
+        update_conn_labels();
+        if (s_cfg_scr) {
+            if (s_link == SCANNER_LINK_NO_RESPONSE) toast_show(TOAST_ERR, "Scanner not responding");
+            else if (s_link == SCANNER_LINK_OK && prev == SCANNER_LINK_NO_RESPONSE) toast_show(TOAST_OK, "Scanner responding again");
+        }
+    }
+    return s_link;
 }
 
 bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx) {
@@ -1561,15 +1613,19 @@ static void beep_cb(lv_event_t *e) {
 
 static void update_conn_labels(void) {
     bool ok = s_ctx && s_ctx->serial_fd >= 0;
+    bool silent = ok && s_link == SCANNER_LINK_NO_RESPONSE;
     if (s_header_led) {
-        lv_led_set_color(s_header_led, lv_color_hex(ok ? C_OK : C_ERR));
+        lv_led_set_color(s_header_led, lv_color_hex(!ok ? C_ERR : silent ? C_WARN : C_OK));
         lv_led_on(s_header_led);
     }
     if (s_header_status) {
-        lv_label_set_text(s_header_status, !ok ? "Offline" : (s_sync == SYNC_WAITING) ? "Reading..." : "Connected");
+        lv_label_set_text(s_header_status, !ok ? "Disconnected" : silent ? "No response"
+                                           : (s_sync == SYNC_WAITING) ? "Reading..." : "Connected");
     }
     if (s_lbl_conn_sub) {
-        if (!ok) lv_label_set_text(s_lbl_conn_sub, "Not connected. Check the cable and port.");
+        if (!ok) lv_label_set_text(s_lbl_conn_sub, "Disconnected. Plug the scanner in; it reconnects by itself.");
+        else if (silent) lv_label_set_text(s_lbl_conn_sub, "The port is open but the scanner isn't answering. "
+                                                         "Check its cable and power.");
         else lv_label_set_text_fmt(s_lbl_conn_sub, "Connected at %s baud, 8N1. %s", BAUD_NAMES[s_ctx->baud_rate],
                                    s_sync == SYNC_DONE    ? "Settings below were read from the scanner." :
                                    s_sync == SYNC_FAILED  ? "Couldn't read the scanner's settings; showing saved values." :
@@ -2351,7 +2407,22 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
 }
 
 void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
-    if (ctx) ctx->serial_fd = serial_fd;
+    if (!ctx || ctx->serial_fd == serial_fd) return;
+    bool was_open = ctx->serial_fd >= 0;
+    ctx->serial_fd = serial_fd;
+    s_rx_acc_len = 0;
+    s_probe_pending = false;
+    s_link = (serial_fd >= 0) ? SCANNER_LINK_OK : SCANNER_LINK_DISCONNECTED;
+    if (serial_fd >= 0) {
+        s_last_rx_tick = lv_tick_get();
+        if (ctx->baud_rate != SCANNER_BAUD_9600) apply_host_baud_rate(serial_fd, ctx->baud_rate);
+        scanner_config_request_from_scanner(ctx); /* it may have been changed while away */
+        if (s_cfg_scr && !was_open) toast_show(TOAST_OK, "Scanner connected");
+    } else {
+        s_sync = SYNC_IDLE;
+        if (s_cfg_scr && was_open) toast_show(TOAST_ERR, "Scanner disconnected");
+    }
+    update_conn_labels();
 }
 
 void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
