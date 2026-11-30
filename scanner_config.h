@@ -40,43 +40,44 @@ extern "C" {
 #define SCANNER_CONFIG_FILE "/etc/yonukiosk/settings.conf"
 #endif
 
-/* Commands whose bytes have not been checked on the real scanner are not sent:
- * their controls are greyed out and marked "Not set up".
- * Build with -DSCANNER_ALLOW_UNVERIFIED_CMDS=1 to send them anyway. */
-#ifndef SCANNER_ALLOW_UNVERIFIED_CMDS
-#define SCANNER_ALLOW_UNVERIFIED_CMDS 0
-#endif
+/* All scanner commands come from the GM69 manual, Appendix 6 ("Serial Port
+ * Instruction"), and are built by scanner_ssi_build_param(). */
 
 typedef enum {
-    SCANNER_MODE_TRIGGER = 0,
-    SCANNER_MODE_HOLD,
-    SCANNER_MODE_CONTINUOUS,
-    SCANNER_MODE_INDUCTION,
+    SCANNER_MODE_TRIGGER = 0,   /* manual: button trigger */
+    SCANNER_MODE_HOLD,          /* manual: button holding */
+    SCANNER_MODE_CONTINUOUS,    /* factory default */
+    SCANNER_MODE_INDUCTION,     /* automatic induction ("auto-sense") */
     SCANNER_MODE_COUNT
 } scanner_read_mode_t;
 
 typedef enum {
     SCANNER_INTERVAL_OFF = 0,
+    SCANNER_INTERVAL_0_5S,      /* factory default */
     SCANNER_INTERVAL_1S,
     SCANNER_INTERVAL_3S,
     SCANNER_INTERVAL_5S,
     SCANNER_INTERVAL_7S,
-    SCANNER_INTERVAL_INF,
+    SCANNER_INTERVAL_INF,       /* same code never read twice in a row */
     SCANNER_INTERVAL_COUNT
 } scanner_same_code_interval_t;
 
 typedef enum {
-    SCANNER_BAUD_9600 = 0,
+    SCANNER_BAUD_9600 = 0,      /* factory default */
+    SCANNER_BAUD_19200,
+    SCANNER_BAUD_38400,
+    SCANNER_BAUD_57600,
     SCANNER_BAUD_115200,
     SCANNER_BAUD_COUNT
 } scanner_baud_rate_t;
 
+/* Illumination and aimer: */
 typedef enum {
-    SCANNER_TERM_NONE = 0,
-    SCANNER_TERM_CR,
-    SCANNER_TERM_LF,
-    SCANNER_TERM_CRLF
-} scanner_terminator_t;
+    SCANNER_LIGHT_AUTO = 0,     /* on only while reading (factory default) */
+    SCANNER_LIGHT_ON,           /* always on */
+    SCANNER_LIGHT_OFF,          /* always off */
+    SCANNER_LIGHT_COUNT
+} scanner_light_mode_t;
 
 typedef struct {
     uint32_t bg_color_hex;      /* screen background          */
@@ -94,17 +95,32 @@ typedef void (*scanner_config_cb_t)(struct scanner_config_ctx_s *ctx);
 typedef struct scanner_config_ctx_s {
     int serial_fd;
 
-    /* Scanner settings */
+    /* Scanner settings (Scan tab) */
     scanner_read_mode_t          read_mode;
     scanner_same_code_interval_t same_code_interval;
-    uint8_t                      buzzer_level;   /* 0 = mute, 1 = low, 2 = medium, 3 = high */
-    bool                         lighting_enabled;
-    bool                         collimation_enabled;
-    bool                         good_read_prompt_enabled;
+    uint8_t                      scan_timeout_idx;   /* 3 s, 5 s, 10 s, 20 s, never */
+    uint8_t                      break_time_ds;      /* continuous: pause between reads, 0.1 s units */
+    uint8_t                      sensitivity;        /* auto-sense: 0 max .. 3 low */
+    uint8_t                      stable_time_idx;    /* auto-sense: 0.3 s, 0.5 s, 1 s */
+    bool                         codes_1d;           /* barcode types */
+    bool                         codes_qr;
+    bool                         codes_datamatrix;
+    bool                         codes_pdf417;
+
+    /* Lights tab */
+    scanner_light_mode_t         lighting_mode;      /* illumination */
+    scanner_light_mode_t         aimer_mode;         /* aiming light (collimation) */
+    bool                         aimer_blink;
+    bool                         good_read_led;
+
+    /* Sound tab */
+    uint8_t                      buzzer_level;       /* 1 = low, 2 = medium, 3 = high */
+    bool                         good_read_prompt_enabled; /* beep on good read */
+    bool                         startup_beep;
+
+    /* System tab */
     scanner_baud_rate_t          baud_rate;
-    scanner_terminator_t         terminator;
-    bool                         prefix_suffix_enabled;
-    bool                         code_id_enabled;
+    bool                         setup_codes_enabled; /* scanner accepts setup barcodes */
 
     /* Kiosk settings */
     scanner_ui_style_t ui_style;
@@ -143,6 +159,9 @@ float scanner_config_screen_scale(const scanner_config_ctx_t *ctx);
  * (wrapping onto several lines if needed). Good for long barcodes. */
 const lv_font_t *scanner_config_fit_font(const char *text, int32_t want_px, int32_t max_w, int32_t max_h);
 
+/* True when the theme's card colour is light, so status colours should be darker */
+bool scanner_config_is_light_theme(const scanner_config_ctx_t *ctx);
+
 /* Kept for older code: applies only the background and text colours to a screen. */
 void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_scr);
 
@@ -152,12 +171,12 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path);
 /* Send raw bytes to the scanner. */
 bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc);
 
-/* Build a Zebra-SSI style PARAM_SEND frame, the format your checked GM69
- * commands use:
- *   [len] C6 04 08 00 [F2] [param] [value] [chk_hi] [chk_lo]
- * Set extended=true for parameters that need the F2 prefix.
+/* Build a PARAM_SEND frame as listed in the GM69 manual, Appendix 6:
+ *   [len] C6 04 08 00 [prefix] [param] [value] [chk_hi] [chk_lo]
+ * prefix: 0 for none, or 0xF0..0xF3 for extended parameters.
+ * The checksum is the two's complement of the byte sum.
  * Returns the frame length (9 or 10), or 0 if out_size is too small. */
-size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended,
+size_t scanner_ssi_build_param(uint8_t prefix, uint8_t param, uint8_t value,
                                uint8_t *out, size_t out_size);
 
 #ifdef __cplusplus

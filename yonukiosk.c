@@ -44,8 +44,9 @@ static kiosk_state_t kiosk_state = KIOSK_IDLE;
 static char last_code[128];
 static char offline_port[64];
 
-#define COLOR_OK   0xA6E3A1
-#define COLOR_ERR  0xF38BA8
+/* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
+#define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
+#define COLOR_ERR  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xDC2626 : 0xF38BA8)
 
 /* LVGL 9.6 replaced lv_obj_add_flag()/lv_obj_remove_flag() with per-flag setters */
 #if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
