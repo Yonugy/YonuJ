@@ -48,6 +48,7 @@ typedef enum {
     SCANNER_MODE_HOLD,          /* manual: button holding */
     SCANNER_MODE_CONTINUOUS,    /* factory default */
     SCANNER_MODE_INDUCTION,     /* automatic induction ("auto-sense") */
+    SCANNER_MODE_HOST,          /* "Touch screen": the kiosk starts/stops decoding (host mode) */
     SCANNER_MODE_COUNT
 } scanner_read_mode_t;
 
@@ -199,6 +200,25 @@ typedef enum {
     SCANNER_LINK_DISCONNECTED
 } scanner_link_t;
 scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx);
+
+/* ---- Touch screen mode (scanner in host mode) ----
+ * START_DECODE / STOP_DECODE from the manual (Table 6-1). Only work while the
+ * scanner is in host mode (read_mode == SCANNER_MODE_HOST). The scanner stops by
+ * itself after a successful read or when the scan timeout runs out. */
+bool scanner_config_start_decode(scanner_config_ctx_t *ctx);
+bool scanner_config_stop_decode(scanner_config_ctx_t *ctx);
+
+/* Scan timeout in ms for the current setting (0 = never) */
+uint32_t scanner_config_scan_timeout_ms(const scanner_config_ctx_t *ctx);
+
+/* State of the last "read settings" request, e.g. to show a spinner while checking */
+typedef enum {
+    SCANNER_SYNC_IDLE = 0,
+    SCANNER_SYNC_WAITING,       /* request sent, waiting for the answer (up to 2 s) */
+    SCANNER_SYNC_DONE,          /* the scanner answered */
+    SCANNER_SYNC_FAILED         /* no answer */
+} scanner_sync_t;
+scanner_sync_t scanner_config_sync_state(void);
 
 /* Ask the scanner for its current settings (also done by scanner_config_init()
  * and when the settings screen opens). */

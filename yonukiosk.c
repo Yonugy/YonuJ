@@ -41,11 +41,15 @@ static lv_timer_t * clear_code_timer = NULL;
 static float ui_k = 1.0f;
 #define K(v) ((int32_t)((v) * ui_k + 0.5f))
 
-typedef enum { KIOSK_IDLE, KIOSK_SCANNED, KIOSK_OFFLINE, KIOSK_NO_RESPONSE } kiosk_state_t;
+typedef enum { KIOSK_IDLE, KIOSK_SCANNED, KIOSK_OFFLINE, KIOSK_NO_RESPONSE, KIOSK_SCANNING } kiosk_state_t;
 static kiosk_state_t kiosk_state = KIOSK_IDLE;
 static char last_code[128];
 static char offline_port[64];   /* serial port path, also used to reconnect */
 static bool scanner_silent = false; /* port open, but the scanner stopped answering */
+static bool checking_link = false;  /* status chip tapped: re-checking the connection */
+static bool last_scan_missed = false; /* touch mode: the last scan timed out without a code */
+static lv_obj_t * status_spin;      /* rotating icon shown while checking */
+static lv_timer_t * scan_timeout_timer = NULL;
 
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
@@ -54,9 +58,11 @@ static bool scanner_silent = false; /* port open, but the scanner stopped answer
 /* LVGL 9.6 replaced lv_obj_add_flag()/lv_obj_remove_flag() with per-flag setters */
 #if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
 #define kiosk_set_hidden(o, en)        lv_obj_set_hidden((o), (en))
+#define kiosk_set_clickable(o, en)     lv_obj_set_clickable((o), (en))
 #define kiosk_set_ignore_layout(o, en) lv_obj_set_ignore_layout((o), (en))
 #else
 #define kiosk_set_hidden(o, en)        ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_HIDDEN) : lv_obj_remove_flag((o), LV_OBJ_FLAG_HIDDEN))
+#define kiosk_set_clickable(o, en)     ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_CLICKABLE) : lv_obj_remove_flag((o), LV_OBJ_FLAG_CLICKABLE))
 #define kiosk_set_ignore_layout(o, en) ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_IGNORE_LAYOUT) : lv_obj_remove_flag((o), LV_OBJ_FLAG_IGNORE_LAYOUT))
 #endif
 
@@ -68,6 +74,7 @@ static int tty_fd = -1;
 // static int drm_ctrl_fd = -1;
 
 static scanner_config_ctx_t scanner_cfg_ctx;
+static bool touch_mode(void) { return scanner_cfg_ctx.read_mode == SCANNER_MODE_HOST; }
 // static const char *MAIN_CFG_BTN_MAP[] = { LV_SYMBOL_SETTINGS " CFG", NULL };
 
 #define BARCODE_SCROLL_UP   "CMD_SCROLL_UP"
@@ -148,6 +155,10 @@ static void fit_code_font(void) {
 }
 
 /* Apply colours and text for the current state */
+static void card_pulse_exec(void * obj, int32_t v) {
+    lv_obj_set_style_border_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
+}
+
 static void render_state(void) {
     const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
     uint32_t caption_hex = st->accent_color_hex;
@@ -178,11 +189,24 @@ static void render_state(void) {
             lv_label_set_text(lbl_hint, "Check the scanner's cable and power.");
             caption_hex = border_hex = COLOR_ERR;
             break;
+        case KIOSK_SCANNING:
+            lv_label_set_text(lbl_caption, "SCANNING...");
+            lv_label_set_text(lbl_code, "Hold the code in front of the scanner");
+            lv_label_set_text(lbl_hint, "Tap again to stop");
+            code_opa = LV_OPA_COVER;
+            break;
         case KIOSK_IDLE:
         default:
-            lv_label_set_text(lbl_caption, "READY TO SCAN");
-            lv_label_set_text(lbl_code, "Waiting for a code");
-            lv_label_set_text(lbl_hint, "Hold a barcode in front of the scanner");
+            if (touch_mode()) {
+                lv_label_set_text(lbl_caption, "TAP TO SCAN");
+                lv_label_set_text(lbl_code, "Tap here to start scanning");
+                lv_label_set_text(lbl_hint, last_scan_missed ? "No code was read. Tap to try again."
+                                                             : "Then hold the code in front of the scanner");
+            } else {
+                lv_label_set_text(lbl_caption, "READY TO SCAN");
+                lv_label_set_text(lbl_code, "Waiting for a code");
+                lv_label_set_text(lbl_hint, "Hold a barcode in front of the scanner");
+            }
             break;
     }
     lv_obj_set_style_text_color(lbl_caption, lv_color_hex(caption_hex), 0);
@@ -194,7 +218,25 @@ static void render_state(void) {
 
     bool online = serial_fd >= 0 && !scanner_silent;
     lv_led_set_color(status_led, lv_color_hex(online ? COLOR_OK : COLOR_ERR));
-    lv_label_set_text(lbl_status, serial_fd < 0 ? "Scanner disconnected" : scanner_silent ? "No response" : "Scanner ready");
+    kiosk_set_hidden(status_led, checking_link);
+    kiosk_set_hidden(status_spin, !checking_link);
+    lv_label_set_text(lbl_status, checking_link ? "Checking..." : serial_fd < 0 ? "Scanner disconnected"
+                                  : scanner_silent ? "No response" : "Scanner ready");
+
+    /* Touch mode: the card is the scan button; it pulses while scanning */
+    lv_anim_delete(card_code, card_pulse_exec);
+    lv_obj_set_style_border_opa(card_code, LV_OPA_COVER, 0);
+    if (kiosk_state == KIOSK_SCANNING) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, card_code);
+        lv_anim_set_values(&a, LV_OPA_COVER, LV_OPA_20);
+        lv_anim_set_duration(&a, 600);
+        lv_anim_set_playback_duration(&a, 600);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&a, card_pulse_exec);
+        lv_anim_start(&a);
+    }
 
     fit_code_font();
 }
@@ -220,6 +262,9 @@ static void yonukiosk_apply_display_config(void) {
 /* Called by the settings screen when a display setting changes, and when it closes */
 static void kiosk_build_ui(void);
 static void hold_bar_stop(void);
+static void spin_exec(void * obj, int32_t v) {
+    lv_obj_set_style_transform_rotation((lv_obj_t *)obj, v, 0);
+}
 
 static void on_cfg_style_changed(scanner_config_ctx_t * ctx) {
     /* Interface size changed: rebuild the layout. Otherwise just restyle. */
@@ -242,7 +287,12 @@ static void hold_bar_stop(void) {
     kiosk_set_hidden(hold_bar, true);
 }
 
+static void stop_scan_timeout(void) {
+    if (scan_timeout_timer) { lv_timer_delete(scan_timeout_timer); scan_timeout_timer = NULL; }
+}
+
 static void reset_code_display(void) {
+    stop_scan_timeout();
     kiosk_state = (serial_fd < 0) ? KIOSK_OFFLINE : scanner_silent ? KIOSK_NO_RESPONSE : KIOSK_IDLE;
     hold_bar_stop();
     render_state();
@@ -260,10 +310,15 @@ static void auto_clear_timer_cb(lv_timer_t * timer) {
 static void show_scanned_code(const char * barcode_text) {
     if (strlen(barcode_text) == 0) return;
 
+    /* A new code always replaces the one on screen straight away and restarts
+     * the hold countdown */
     snprintf(last_code, sizeof(last_code), "%s", barcode_text);
-    scan_log_add(barcode_text); /* save every scan to the SQLite database */
+    stop_scan_timeout();          /* touch mode: the scanner stops by itself after a read */
+    last_scan_missed = false;
     kiosk_state = KIOSK_SCANNED;
     render_state();
+    lv_refr_now(NULL);            /* draw it now, before saving */
+    scan_log_add(barcode_text);   /* save every scan to the SQLite database */
 
     /* Lets you test scanner settings while the settings screen is open */
     scanner_config_notify_scan(barcode_text);
@@ -288,6 +343,64 @@ static void show_scanned_code(const char * barcode_text) {
         lv_anim_set_exec_cb(&a, hold_bar_exec);
         lv_anim_start(&a);
     }
+}
+
+/* ---- Touch screen mode: tap the card to start / stop scanning ---- */
+static void scan_timeout_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    scan_timeout_timer = NULL;
+    if (kiosk_state != KIOSK_SCANNING) return;
+    last_scan_missed = true;      /* the scanner gave up: say so */
+    reset_code_display();
+}
+
+static void card_tap_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    if (!touch_mode() || serial_fd < 0 || scanner_silent) return;
+    if (kiosk_state == KIOSK_SCANNING) {
+        scanner_config_stop_decode(&scanner_cfg_ctx);
+        last_scan_missed = false;
+        reset_code_display();
+        return;
+    }
+    if (!scanner_config_start_decode(&scanner_cfg_ctx)) return;
+    if (clear_code_timer) { lv_timer_delete(clear_code_timer); clear_code_timer = NULL; }
+    hold_bar_stop();
+    kiosk_state = KIOSK_SCANNING;
+    render_state();
+    stop_scan_timeout();
+    uint32_t ms = scanner_config_scan_timeout_ms(&scanner_cfg_ctx); /* scanner stops after this */
+    if (ms > 0) {
+        scan_timeout_timer = lv_timer_create(scan_timeout_cb, ms + 300, NULL);
+        lv_timer_set_repeat_count(scan_timeout_timer, 1);
+    }
+}
+
+/* ---- Status chip: tap to check the connection again ---- */
+static void link_monitor_timer(lv_timer_t * timer);
+
+static void check_done_timer(lv_timer_t * t) {
+    /* Wait for the scanner's answer (or the 2 s timeout), then show the result */
+    if (serial_fd >= 0 && scanner_config_sync_state() == SCANNER_SYNC_WAITING) return;
+    lv_timer_delete(t);
+    checking_link = false;
+    if (serial_fd >= 0) {
+        bool silent = scanner_config_link_check(&scanner_cfg_ctx) == SCANNER_LINK_NO_RESPONSE;
+        if (silent != scanner_silent) { scanner_silent = silent; reset_code_display(); return; }
+    }
+    render_state();
+}
+
+static void status_chip_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    if (checking_link) return;
+    checking_link = true;
+    render_state();
+    if (serial_fd < 0) link_monitor_timer(NULL);                 /* try to reopen the port now */
+    if (serial_fd >= 0) scanner_config_request_from_scanner(&scanner_cfg_ctx);
+    /* Keep the spinner for at least 0.6 s so the check is visible */
+    lv_timer_t * t = lv_timer_create(check_done_timer, 600, NULL);
+    LV_UNUSED(t);
 }
 
 static void cfg_button_event_cb(lv_event_t * e) {
@@ -513,8 +626,17 @@ static void serial_poll_timer(lv_timer_t * timer) {
     LV_UNUSED(timer);
     if (serial_fd < 0) return;
 
-    uint8_t temp_buf[160];
-    int n = read(serial_fd, temp_buf, 64);
+    /* Read everything that's waiting (two codes back to back can be > 64 bytes) */
+    uint8_t temp_buf[640];
+    int n = 0;
+    for (;;) {
+        int r = read(serial_fd, temp_buf + n, 256);
+        if (r > 0) { n += r; if (n + 256 > 512) break; continue; }
+        if (r == 0 && n == 0) { n = 0; break; }               /* hang-up, handled below */
+        if (r < 0 && n > 0) break;                             /* read all for now */
+        if (r < 0) { n = -1; }
+        break;
+    }
     /* Unplugged: read() fails (EIO/ENODEV), or returns 0 = hang-up (VMIN is 1, so
      * "no data yet" is EAGAIN, never 0) */
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -643,8 +765,31 @@ static void kiosk_build_ui(void) {
     status_led = lv_led_create(status_chip);
     lv_obj_set_size(status_led, K(10), K(10));
     lv_obj_set_style_shadow_spread(status_led, K(2), 0);
+    status_spin = lv_label_create(status_chip);
+    lv_label_set_text(status_spin, LV_SYMBOL_REFRESH);
+    lv_obj_set_style_text_font(status_spin, font_dp(14), 0);
+    {
+        int32_t sz = lv_font_get_line_height(font_dp(14));
+        lv_obj_set_size(status_spin, sz, sz);
+        lv_obj_set_style_text_align(status_spin, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_transform_pivot_x(status_spin, sz / 2, 0);
+        lv_obj_set_style_transform_pivot_y(status_spin, sz / 2, 0);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, status_spin);
+        lv_anim_set_values(&a, 0, 3600);
+        lv_anim_set_duration(&a, 900);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&a, spin_exec);
+        lv_anim_start(&a);
+        kiosk_set_hidden(status_spin, true);
+    }
     lbl_status = lv_label_create(status_chip);
     lv_obj_set_style_text_font(lbl_status, font_dp(14), 0);
+    /* Tap the status to check the connection again */
+    kiosk_set_clickable(status_chip, true);
+    lv_obj_set_ext_click_area(status_chip, K(8));
+    lv_obj_add_event_cb(status_chip, status_chip_cb, LV_EVENT_CLICKED, NULL);
 
     /* ---- Result card: fills the rest of the screen ---- */
     card_code = lv_obj_create(main_screen);
@@ -658,6 +803,8 @@ static void kiosk_build_ui(void) {
     lv_obj_set_flex_flow(card_code, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card_code, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollable(card_code, false);
+    kiosk_set_clickable(card_code, true);                         /* touch mode: tap to scan */
+    lv_obj_add_event_cb(card_code, card_tap_cb, LV_EVENT_CLICKED, NULL);
 
     lbl_caption = lv_label_create(card_code);
     lv_obj_set_style_text_font(lbl_caption, font_dp(14), 0);
@@ -712,6 +859,6 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     }
 
     yonukiosk_apply_display_config();
-    lv_timer_create(serial_poll_timer, 100, NULL);
+    lv_timer_create(serial_poll_timer, 20, NULL);  /* every 20 ms: scans show without delay */
     lv_timer_create(link_monitor_timer, 1000, NULL);
 }

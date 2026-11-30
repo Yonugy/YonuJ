@@ -88,16 +88,18 @@ static void after_aimer(void);
 static void after_mute(void);
 
 /* --- Scan --- */
-static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "" };
-static const char *const MODE_NAMES[] = { "Trigger", "Hold", "Continuous", "Auto-sense" };
-static const uint8_t MODE_VAL[] = { 0x02, 0x00, 0x04, 0x09 };
+static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "\n",
+                                        "Touch screen", "" };
+static const char *const MODE_NAMES[] = { "Trigger", "Hold", "Continuous", "Auto-sense", "Touch screen" };
+static const uint8_t MODE_VAL[] = { 0x02, 0x00, 0x04, 0x09, 0x08 }; /* 08 = host mode */
 static const char *const MODE_DESC[] = {
     "Press the trigger once to read one code.",
     "Keeps scanning while the trigger is held down.",
     "Always scanning. Best for hands-free kiosks.",
     "Starts scanning when something is held in front of it.",
+    "Tap the kiosk screen to start scanning, tap again to stop. No button needed.",
 };
-static const seg_setting_t SET_MODE = { "Read mode", 0x00, 0x8A, MODE_VAL, MODE_NAMES, MODE_MAP, 4, 2,
+static const seg_setting_t SET_MODE = { "Read mode", 0x00, 0x8A, MODE_VAL, MODE_NAMES, MODE_MAP, 5, 3,
                                         FIELD(read_mode), after_mode, NULL, NULL, false };
 
 /* Duplicate filter: "0.5s" uses a different parameter (F3 03) than the quick options (F2 C9) */
@@ -377,6 +379,7 @@ static const lv_font_t *s_font_title;
 /* Widgets that need refreshing after a change */
 static lv_obj_t *s_header_led;
 static lv_obj_t *s_header_status;
+static lv_obj_t *s_header_spin;
 static lv_obj_t *s_lbl_mode_desc;
 static lv_obj_t *s_lbl_interval_desc;
 static lv_obj_t *s_seg_mode;
@@ -589,11 +592,25 @@ static void apply_host_baud_rate(int fd, scanner_baud_rate_t baud) {
     tcsetattr(fd, TCSANOW, &tty);
 }
 
+/* The scanner only sends binary replies (ACK/NAK, values) right after we send it
+ * something. Only then may the serial filter hold bytes back while a reply is
+ * incomplete; the rest of the time barcode bytes pass straight through. */
+static uint32_t s_expect_tick = 0;
+static bool s_expect_any = false;
+static void expect_reply(void) {
+    s_expect_tick = lv_tick_get();
+    s_expect_any = true;
+}
+static bool expecting_reply(void) {
+    return s_expect_any && lv_tick_elaps(s_expect_tick) < 1500;
+}
+
 bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc) {
     if (!ctx || ctx->serial_fd < 0 || !cmd || len == 0) {
         if (s_cfg_scr) toast_show(TOAST_ERR, "Scanner not connected");
         return false;
     }
+    expect_reply();
     ssize_t written = write(ctx->serial_fd, cmd, len);
     tcdrain(ctx->serial_fd);
     usleep(30000);
@@ -791,14 +808,15 @@ size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t 
     if (!ctx || !buf) return 0;
     if (len > 0) s_last_rx_tick = lv_tick_get(); /* any byte means the scanner is there */
     /* Join with bytes held back from last time */
-    uint8_t work[sizeof(s_rx_acc) + 256];
+    uint8_t work[sizeof(s_rx_acc) + 1024];
     size_t wn = 0;
     memcpy(work, s_rx_acc, s_rx_acc_len);
     wn = s_rx_acc_len;
     size_t take = LV_MIN(len, sizeof(work) - wn);
     memcpy(work + wn, buf, take);
     wn += take;
-    bool stale = s_rx_acc_len > 0 && lv_tick_elaps(s_rx_acc_tick) > 300; /* held too long: it's data */
+    bool stale = s_rx_acc_len > 0 && lv_tick_elaps(s_rx_acc_tick) > 150; /* held too long: it's data */
+    bool expecting = expecting_reply();
     s_rx_acc_len = 0;
 
     size_t out = 0, i = 0;
@@ -806,10 +824,12 @@ size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t 
         uint8_t b = work[i];
         bool may_start = (b >= 0x04 && b <= 0x50);
         if (may_start && !stale) {
-            if (i + 1 >= wn) break;                       /* need the next byte to decide */
+            /* Wait for more bytes only while a reply is expected; otherwise
+             * barcode bytes (like a final CR) are never delayed */
+            if (i + 1 >= wn) { if (expecting) break; goto data; }
             if (is_ssi_opcode(work[i + 1])) {
                 size_t need = (size_t)b + 2;              /* length byte excludes the checksum */
-                if (wn - i < need) break;                 /* frame not complete yet */
+                if (wn - i < need) { if (expecting) break; goto data; } /* frame not complete yet */
                 if (ssi_checksum_ok(work + i, need)) {
                     handle_frame(ctx, work + i, need);
                     i += need;
@@ -817,6 +837,7 @@ size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t 
                 }
             }
         }
+    data:
         stale = false;
         if (out < cap) buf[out++] = b;
         i++;
@@ -835,6 +856,7 @@ static void sync_timeout_cb(lv_timer_t *t) {
     s_sync_timeout = NULL;
     if (s_sync != SYNC_WAITING) return;
     s_sync = SYNC_FAILED;
+    if (s_ever_replied) s_link = SCANNER_LINK_NO_RESPONSE; /* it used to answer: it's gone quiet */
     update_conn_labels();
     if (s_cfg_scr) toast_show(TOAST_WARN, "Couldn't read the scanner's settings. Showing the last saved values.");
 }
@@ -854,6 +876,7 @@ static void send_request(scanner_config_ctx_t *ctx, const uint8_t *params, size_
     f[i++] = (uint8_t)(chk >> 8);
     f[i++] = (uint8_t)(chk & 0xFF);
     log_bytes("request", f, i);
+    expect_reply();
     ssize_t w = write(ctx->serial_fd, f, i);
     LV_UNUSED(w);
     tcdrain(ctx->serial_fd);
@@ -896,6 +919,44 @@ scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx) {
         }
     }
     return s_link;
+}
+
+static bool send_decode_cmd(scanner_config_ctx_t *ctx, uint8_t opcode) {
+    if (!ctx || ctx->serial_fd < 0) return false;
+    static const uint8_t WAKE = 0x00;  /* the scanner may be asleep (manual, Appendix 6) */
+    ssize_t w = write(ctx->serial_fd, &WAKE, 1);
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(50000);
+    uint8_t f[6] = { 0x04, opcode, 0x04, 0x00, 0, 0 };
+    uint16_t sum = (uint16_t)(f[0] + f[1] + f[2] + f[3]);
+    uint16_t chk = (uint16_t)(0x10000u - sum);
+    f[4] = (uint8_t)(chk >> 8);
+    f[5] = (uint8_t)(chk & 0xFF);
+    expect_reply();
+    return write(ctx->serial_fd, f, sizeof(f)) == (ssize_t)sizeof(f);
+}
+
+bool scanner_config_start_decode(scanner_config_ctx_t *ctx) {
+    return send_decode_cmd(ctx, 0xE4); /* START_DECODE: 04 E4 04 00 FF 14 */
+}
+
+bool scanner_config_stop_decode(scanner_config_ctx_t *ctx) {
+    return send_decode_cmd(ctx, 0xE5); /* STOP_DECODE: 04 E5 04 00 FF 13 */
+}
+
+uint32_t scanner_config_scan_timeout_ms(const scanner_config_ctx_t *ctx) {
+    static const uint32_t MS[] = { 3000, 5000, 10000, 20000, 0 };
+    return (ctx && ctx->scan_timeout_idx < 5) ? MS[ctx->scan_timeout_idx] : 3000;
+}
+
+scanner_sync_t scanner_config_sync_state(void) {
+    switch (s_sync) {
+        case SYNC_WAITING: return SCANNER_SYNC_WAITING;
+        case SYNC_DONE:    return SCANNER_SYNC_DONE;
+        case SYNC_FAILED:  return SCANNER_SYNC_FAILED;
+        default:           return SCANNER_SYNC_IDLE;
+    }
 }
 
 bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx) {
@@ -1616,13 +1677,16 @@ static void beep_cb(lv_event_t *e) {
 static void update_conn_labels(void) {
     bool ok = s_ctx && s_ctx->serial_fd >= 0;
     bool silent = ok && s_link == SCANNER_LINK_NO_RESPONSE;
+    bool checking = ok && s_sync == SYNC_WAITING;
     if (s_header_led) {
         lv_led_set_color(s_header_led, lv_color_hex(!ok ? C_ERR : silent ? C_WARN : C_OK));
         lv_led_on(s_header_led);
+        obj_set_hidden(s_header_led, checking);
     }
+    if (s_header_spin) obj_set_hidden(s_header_spin, !checking);
     if (s_header_status) {
-        lv_label_set_text(s_header_status, !ok ? "Disconnected" : silent ? "No response"
-                                           : (s_sync == SYNC_WAITING) ? "Reading..." : "Connected");
+        lv_label_set_text(s_header_status, !ok ? "Disconnected" : checking ? "Checking..."
+                                           : silent ? "No response" : "Connected");
     }
     if (s_lbl_conn_sub) {
         if (!ok) lv_label_set_text(s_lbl_conn_sub, "Disconnected. Plug the scanner in; it reconnects by itself.");
@@ -2141,6 +2205,40 @@ static void build_rail(lv_obj_t *scr, int32_t y, int32_t rail_w, int32_t rail_h)
     }
 }
 
+/* Rotating refresh icon, shown while the connection is being checked */
+static void spin_exec(void *obj, int32_t v) {
+    lv_obj_set_style_transform_rotation((lv_obj_t *)obj, v, 0);
+}
+
+static lv_obj_t *make_spinner(lv_obj_t *parent, const lv_font_t *font, uint32_t color) {
+    int32_t sz = lv_font_get_line_height(font);
+    lv_obj_t *sp = make_label(parent, LV_SYMBOL_REFRESH, font, color);
+    lv_obj_set_size(sp, sz, sz);
+    lv_obj_set_style_text_align(sp, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_transform_pivot_x(sp, sz / 2, 0);
+    lv_obj_set_style_transform_pivot_y(sp, sz / 2, 0);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, sp);
+    lv_anim_set_values(&a, 0, 3600);
+    lv_anim_set_duration(&a, 900);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_exec_cb(&a, spin_exec);
+    lv_anim_start(&a);
+    obj_set_hidden(sp, true);
+    return sp;
+}
+
+static void status_chip_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    if (!s_ctx || s_ctx->serial_fd < 0) {
+        toast_show(TOAST_ERR, "Scanner disconnected. Plug it in; it reconnects by itself.");
+        return;
+    }
+    if (s_sync == SYNC_WAITING) return; /* already checking */
+    scanner_config_request_from_scanner(s_ctx);
+}
+
 static void build_header(lv_obj_t *scr, int32_t header_h) {
     lv_obj_t *hdr = make_plain(scr);
     lv_obj_set_size(hdr, lv_pct(100), header_h);
@@ -2176,13 +2274,20 @@ static void build_header(lv_obj_t *scr, int32_t header_h) {
     s_header_led = lv_led_create(chip);
     lv_obj_set_size(s_header_led, SC(10), SC(10));
     lv_obj_set_style_shadow_spread(s_header_led, SC(2), 0);
+    s_header_spin = make_spinner(chip, s_font_small, C_ACCENT);
     s_header_status = make_label(chip, "", s_font_small, C_TEXT);
+
+    /* Tap the status to check the connection again */
+    obj_set_clickable(chip, true);
+    lv_obj_set_ext_click_area(chip, SC(8));
+    lv_obj_set_style_bg_color(chip, lv_color_hex(C_CARD_HI), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(chip, status_chip_cb, LV_EVENT_CLICKED, NULL);
 }
 
 static void reset_widget_refs(void) {
     s_tabview = NULL;
     memset(s_rail_btn, 0, sizeof(s_rail_btn));
-    s_header_led = s_header_status = NULL;
+    s_header_led = s_header_status = s_header_spin = NULL;
     s_lbl_mode_desc = s_lbl_interval_desc = NULL;
     s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
     s_lbl_conn_sub = NULL;
