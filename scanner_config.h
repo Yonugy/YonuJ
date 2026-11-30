@@ -100,7 +100,7 @@ typedef struct scanner_config_ctx_s {
     scanner_same_code_interval_t same_code_interval;
     uint8_t                      scan_timeout_idx;   /* 3 s, 5 s, 10 s, 20 s, never */
     uint8_t                      break_time_ds;      /* continuous: pause between reads, 0.1 s units */
-    uint8_t                      sensitivity;        /* auto-sense: 0 max .. 3 low */
+    uint8_t                      sensitivity;        /* auto-sense: 1 high, 2 medium, 3 low */
     uint8_t                      stable_time_idx;    /* auto-sense: 0.3 s, 0.5 s, 1 s */
     bool                         codes_1d;           /* barcode types */
     bool                         codes_qr;

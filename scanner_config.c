@@ -122,11 +122,13 @@ static const uint8_t BREAK_VAL[] = { 0, 5, 10, 20, 30 }; /* 0.1 s units, also th
 static const seg_setting_t SET_BREAK = { "Pause between reads", 0x00, 0x89, BREAK_VAL, BREAK_NAMES, BREAK_MAP,
                                          5, 1, FIELD(break_time_ds), NULL, NULL, NULL, true };
 
-static const char *const SENS_MAP[] = { "Max", "High", "Medium", "Low", "" };
-static const char *const SENS_NAMES[] = { "maximum", "high", "medium", "low" };
-static const uint8_t SENS_VAL[] = { 0x00, 0x01, 0x02, 0x03 };
-static const seg_setting_t SET_SENS = { "Sensitivity", 0xF2, 0x04, SENS_VAL, SENS_NAMES, SENS_MAP, 4, 1,
-                                        FIELD(sensitivity), NULL, NULL, NULL, false };
+/* Stored as the scanner's own value (1 high, 2 medium, 3 low); the manual's
+ * "super high" (0) isn't offered and shows as High */
+static const char *const SENS_MAP[] = { "High", "Medium", "Low", "" };
+static const char *const SENS_NAMES[] = { "high", "medium", "low" };
+static const uint8_t SENS_VAL[] = { 0x01, 0x02, 0x03 };
+static const seg_setting_t SET_SENS = { "Sensitivity", 0xF2, 0x04, SENS_VAL, SENS_NAMES, SENS_MAP, 3, 1,
+                                        FIELD(sensitivity), NULL, NULL, NULL, true };
 
 static const char *const STABLE_MAP[] = { "0.3s", "0.5s", "1s", "" };
 static const char *const STABLE_NAMES[] = { "0.3 s", "0.5 s", "1 s" };
