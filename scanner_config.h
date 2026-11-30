@@ -10,7 +10,19 @@
  *   LV_USE_MSGBOX, LV_USE_LED, LV_USE_LABEL
  *   At least LV_FONT_MONTSERRAT_12 and LV_FONT_MONTSERRAT_14.
  *   Any other Montserrat size you enable (16, 20, 24, 28...) is found
- *   automatically and offered as a kiosk text size.
+ *   automatically: it is offered as a kiosk text size and used by the settings
+ *   screen on large or high-density displays. Recommended: 12 14 16 20 24 28.
+ *
+ * Screen sizes (3.5" to 10"):
+ *   Sizes are based on the physical size of the screen, not its resolution, so a
+ *   button is about the same size under your finger on every display
+ *   (touch targets are at least ~7.5 mm). Wide screens show cards side by side
+ *   instead of stretching them. The physical size is found from, in order:
+ *     1. ctx->screen_diag_in, if you set it (e.g. 3.5f, 7.0f, 10.1f)
+ *     2. lv_display_set_dpi(), if you set it to something other than LV_DPI_DEF
+ *     3. a guess from the resolution (480x320 = 3.5", 800x480 and 1024x600 = 7",
+ *        bigger = 10.1")
+ *   The user can also pick S / M / L / XL on the System tab.
  */
 
 #include "lvgl/lvgl.h"
@@ -94,6 +106,10 @@ typedef struct scanner_config_ctx_s {
     /* Kiosk settings */
     scanner_ui_style_t ui_style;
     uint32_t           result_hold_ms;            /* 0 = keep the result until the next scan */
+
+    /* Settings screen sizing */
+    float   screen_diag_in;       /* physical diagonal in inches, 0 = detect automatically */
+    uint8_t settings_scale_pct;   /* user size choice: 85 (S), 100 (M), 120 (L), 140 (XL) */
 
     /* Called when a display setting changes (live) and when the settings screen closes. */
     scanner_config_cb_t on_style_changed;
