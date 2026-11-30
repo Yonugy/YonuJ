@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <xf86drm.h>
 #include "scanner_config.h"
+#include "scan_log.h"
 
 #include "assets/scroll_up_qr.h"
 #include "assets/scroll_down_qr.h"
@@ -260,6 +261,7 @@ static void show_scanned_code(const char * barcode_text) {
     if (strlen(barcode_text) == 0) return;
 
     snprintf(last_code, sizeof(last_code), "%s", barcode_text);
+    scan_log_add(barcode_text); /* save every scan to the SQLite database */
     kiosk_state = KIOSK_SCANNED;
     render_state();
 
@@ -689,6 +691,7 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     init_tty_graphics("/dev/tty2");
     setup_serial(port_path);
     scanner_config_init(&scanner_cfg_ctx, serial_fd); /* also loads saved settings */
+    scan_log_open(SCAN_LOG_FILE);                     /* database of scanned codes */
     scanner_cfg_ctx.on_style_changed = on_cfg_style_changed;
 
     snprintf(offline_port, sizeof(offline_port), "%s", port_path ? port_path : "serial port");
