@@ -467,12 +467,16 @@ static void serial_poll_timer(lv_timer_t * timer) {
     LV_UNUSED(timer);
     if (serial_fd < 0) return;
 
-    char temp_buf[32];
-    int n = read(serial_fd, temp_buf, sizeof(temp_buf) - 1);
+    uint8_t temp_buf[160];
+    int n = read(serial_fd, temp_buf, 64);
+    if (n < 0) n = 0;
+    /* Take out the scanner's own replies (ACK/NAK, current settings): only barcode
+     * bytes are left. Called even with no new bytes so timeouts are handled. */
+    n = (int)scanner_config_rx_filter(&scanner_cfg_ctx, temp_buf, (size_t)n, sizeof(temp_buf));
 
     if (n > 0) {
         for (int i = 0; i < n; i++) {
-            char c = temp_buf[i];
+            char c = (char)temp_buf[i];
 
             if (c == 0x02 || c == 0x04 || c == 0x05) continue;
             if (rx_index == 0 && (c == ',' || c == '$')) continue;

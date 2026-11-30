@@ -170,6 +170,26 @@ void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_s
 bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path);
 bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path);
 
+/* ---- Reading the scanner's current settings ----
+ * The scanner answers a PARAM_REQUEST with its current values. Call
+ * scanner_config_rx_filter() on every chunk read from the serial port (even an
+ * empty one, so timeouts are handled): it takes out the scanner's binary replies
+ * (ACK/NAK and parameter values), applies the values to ctx, and leaves only the
+ * barcode bytes in buf. Returns how many barcode bytes are left.
+ * buf must have room for cap bytes (a few bytes may be held back between calls).
+ * Note: the GM69 manual names PARAM_REQUEST but doesn't print its format; the
+ * standard SSI format is used ([len] C7 04 00 [params] [checksum]). */
+size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t len, size_t cap);
+
+/* Ask the scanner for its current settings (also done by scanner_config_init()
+ * and when the settings screen opens). */
+bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx);
+
+/* Print request/reply bytes to stderr, to check the exchange on real hardware */
+#ifndef SCANNER_CONFIG_LOG_SYNC
+#define SCANNER_CONFIG_LOG_SYNC 1
+#endif
+
 /* Send raw bytes to the scanner. */
 bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc);
 
