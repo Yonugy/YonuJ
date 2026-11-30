@@ -1,0 +1,1707 @@
+/*
+ * scanner_config.c - Settings screen for the GM69 scanner and the YonuKiosk display (LVGL v9)
+ *
+ * Layout (built for 480x320, scales up to larger screens):
+ *
+ *   +--------------------------------------------------------------+
+ *   | <  Settings                                    (o) Connected |  header
+ *   +---------+----------------------------------------------------+
+ *   |  Scan   |  READ MODE                                         |
+ *   |  Sound  |  [ Trigger | Hold ]                                |  grouped cards,
+ *   | Display |  [ Continuous | Auto-sense ]                        |  segmented controls,
+ *   | System  |  Press the trigger once to read one code.          |  switches,
+ *   |         |  DUPLICATE FILTER  [Off|1s|3s|5s|7s|Once]          |  toasts, confirm dialogs
+ *   +---------+----------------------------------------------------+
+ *
+ * - Scanner changes are sent as soon as you tap. A toast confirms or shows the error,
+ *   and the control goes back to its old value if sending fails.
+ * - Display changes update a live preview and the kiosk screen behind it straight away.
+ * - Settings are saved to SCANNER_CONFIG_FILE when you leave the screen.
+ * - The settings screen keeps its own fixed colours, so a bad colour choice
+ *   (e.g. black text on black) can never make it unreadable.
+ */
+#include "scanner_config.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
+
+/* LVGL 9.6 added lv_obj_set_scrollable()/lv_obj_set_clickable() and deprecated
+ * lv_obj_add_flag()/lv_obj_remove_flag(). Use whichever this LVGL version has. */
+#if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
+#define obj_set_scrollable(o, en) lv_obj_set_scrollable((o), (en))
+#define obj_set_clickable(o, en)  lv_obj_set_clickable((o), (en))
+#else
+static inline void obj_set_flag(lv_obj_t *o, lv_obj_flag_t f, bool en) {
+    if (en) lv_obj_add_flag(o, f);
+    else lv_obj_remove_flag(o, f);
+}
+#define obj_set_scrollable(o, en) obj_set_flag((o), LV_OBJ_FLAG_SCROLLABLE, (en))
+#define obj_set_clickable(o, en)  obj_set_flag((o), LV_OBJ_FLAG_CLICKABLE, (en))
+#endif
+
+/* =========================================================================
+ *  Scanner commands
+ *  verified = true  -> bytes checked on the real GM69, sent normally.
+ *  verified = false -> placeholder, control is greyed out (see
+ *                      SCANNER_ALLOW_UNVERIFIED_CMDS). Replace the bytes, set it to
+ *                      true, and the control turns on by itself.
+ *  Tip: scanner_ssi_build_param() works out the checksum for SSI-style frames.
+ * ========================================================================= */
+typedef struct {
+    const uint8_t *data;
+    uint8_t        len;
+    bool           verified;
+} scanner_cmd_t;
+
+#define CMD_DEF(name, is_verified, ...)                                        \
+    static const uint8_t name##_BYTES[] = { __VA_ARGS__ };                    \
+    static const scanner_cmd_t name = { name##_BYTES, (uint8_t)sizeof(name##_BYTES), is_verified }
+
+/* Read modes (SSI param 0x8A) */
+CMD_DEF(CMD_MODE_TRIGGER,    true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x02, 0xFE, 0x9B);
+CMD_DEF(CMD_MODE_HOLD,       true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x00, 0xFE, 0x9D);
+CMD_DEF(CMD_MODE_CONTINUOUS, true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x04, 0xFE, 0x99);
+CMD_DEF(CMD_MODE_INDUCTION,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x09, 0xFE, 0x94);
+
+/* Same-code interval (SSI extended param F2 C9) */
+CMD_DEF(CMD_INTERVAL_OFF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x00, 0xFD, 0x6B);
+CMD_DEF(CMD_INTERVAL_1S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x01, 0xFD, 0x6A);
+CMD_DEF(CMD_INTERVAL_3S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x03, 0xFD, 0x68);
+CMD_DEF(CMD_INTERVAL_5S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x05, 0xFD, 0x66);
+CMD_DEF(CMD_INTERVAL_7S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x07, 0xFD, 0x64);
+CMD_DEF(CMD_INTERVAL_INF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x09, 0xFD, 0x62);
+
+/* Beeper volume (SSI param 0x8C: 0 = high, 1 = medium, 2 = low) */
+CMD_DEF(CMD_BEEP_MUTE, false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4); /* TODO */
+CMD_DEF(CMD_BEEP_LOW,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x02, 0xFE, 0x99);
+CMD_DEF(CMD_BEEP_MED,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x01, 0xFE, 0x9A);
+CMD_DEF(CMD_BEEP_HIGH, true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x00, 0xFE, 0x9B);
+
+/* Illumination, aimer (collimation) */
+CMD_DEF(CMD_LIGHTING_ON,     true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x02, 0x01, 0xFE, 0x31);
+CMD_DEF(CMD_LIGHTING_OFF,    true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x02, 0x02, 0xFE, 0x30);
+CMD_DEF(CMD_COLLIMATION_ON,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x03, 0x01, 0xFE, 0x30);
+CMD_DEF(CMD_COLLIMATION_OFF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x03, 0x02, 0xFE, 0x2F);
+
+/* TODO placeholders - replace with real commands, then set verified = true */
+CMD_DEF(CMD_PROMPT_ON,       false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x01, 0xD5, 0xA5);
+CMD_DEF(CMD_PROMPT_OFF,      false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4);
+CMD_DEF(CMD_BAUD_9600,       false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4);
+CMD_DEF(CMD_BAUD_115200,     false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x01, 0xD5, 0xA5);
+CMD_DEF(CMD_FACTORY_RESET,   false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0xFF, 0xD6, 0xA3);
+
+static const scanner_cmd_t *const MODE_CMDS[SCANNER_MODE_COUNT] = {
+    &CMD_MODE_TRIGGER, &CMD_MODE_HOLD, &CMD_MODE_CONTINUOUS, &CMD_MODE_INDUCTION
+};
+static const scanner_cmd_t *const INTERVAL_CMDS[SCANNER_INTERVAL_COUNT] = {
+    &CMD_INTERVAL_OFF, &CMD_INTERVAL_1S, &CMD_INTERVAL_3S,
+    &CMD_INTERVAL_5S, &CMD_INTERVAL_7S, &CMD_INTERVAL_INF
+};
+static const scanner_cmd_t *const BEEP_CMDS[4] = {
+    &CMD_BEEP_MUTE, &CMD_BEEP_LOW, &CMD_BEEP_MED, &CMD_BEEP_HIGH
+};
+
+static bool cmd_available(const scanner_cmd_t *cmd) {
+    return cmd && (cmd->verified || SCANNER_ALLOW_UNVERIFIED_CMDS);
+}
+
+/* =========================================================================
+ *  Text and option tables
+ * ========================================================================= */
+static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "" };
+static const char *const MODE_NAMES[] = { "Trigger", "Hold", "Continuous", "Auto-sense" };
+static const char *const MODE_DESC[] = {
+    "Press the trigger once to read one code.",
+    "Keeps scanning while the trigger is held down.",
+    "Always scanning. Best for hands-free kiosks.",
+    "Wakes up and scans when a code is held in front of it.",
+};
+
+static const char *const INTERVAL_MAP[] = { "Off", "1s", "3s", "5s", "7s", "Once", "" };
+static const uint8_t INTERVAL_SECS[] = { 0, 1, 3, 5, 7, 0 };
+
+static const char *const BEEP_MAP[] = { "Mute", "Low", "Medium", "High", "" };
+
+static const char *const BAUD_MAP[] = { "9600", "115200", "" };
+static const char *const BAUD_NAMES[] = { "9600", "115200" };
+
+#define HOLD_OPT_COUNT 4
+static const char *const HOLD_MAP[] = { "2 s", "4 s", "8 s", "Keep", "" };
+static const uint32_t HOLD_MS[HOLD_OPT_COUNT] = { 2000, 4000, 8000, 0 };
+
+typedef struct {
+    const char *name;
+    uint32_t bg, surface, accent, text;
+} ui_theme_t;
+
+static const ui_theme_t THEMES[] = {
+    { "Mocha",    0x1E1E2E, 0x2A2B3D, 0x89B4FA, 0xCDD6F4 },
+    { "Midnight", 0x000000, 0x111827, 0x22D3EE, 0xF8FAFC },
+    { "Ocean",    0x0F172A, 0x1E293B, 0x38BDF8, 0xE2E8F0 },
+    { "Forest",   0x0C1A13, 0x163326, 0x4ADE80, 0xE7F5EC },
+    { "Sunset",   0x2B1B24, 0x3D2431, 0xFB923C, 0xFDECE2 },
+    { "Paper",    0xF5F5F4, 0xFFFFFF, 0x2563EB, 0x1C1917 },
+};
+#define THEME_COUNT ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
+
+static const uint32_t PALETTE[] = {
+    0x000000, 0x1E1E2E, 0x313244, 0x6C7086, 0xBAC2DE, 0xFFFFFF,
+    0xF38BA8, 0xFAB387, 0xF9E2AF, 0xA6E3A1, 0x94E2D5, 0x89DCEB,
+    0x89B4FA, 0xB4BEFE, 0xCBA6F7, 0xF5C2E7, 0x74C7EC, 0xEBA0AC,
+    0x0F172A, 0x14532D,
+};
+#define PALETTE_COUNT ((int)(sizeof(PALETTE) / sizeof(PALETTE[0])))
+
+/* =========================================================================
+ *  Settings-screen colours (fixed, not changed by the kiosk theme)
+ * ========================================================================= */
+#define C_BG        0x11111B
+#define C_PANEL     0x181825
+#define C_CARD      0x1E1E2E
+#define C_CARD_HI   0x313244
+#define C_BORDER    0x45475A
+#define C_TEXT      0xCDD6F4
+#define C_SUBTEXT   0xA6ADC8
+#define C_MUTED     0x6C7086
+#define C_ACCENT    0x89B4FA
+#define C_ON_ACCENT 0x11111B
+#define C_OK        0xA6E3A1
+#define C_WARN      0xF9E2AF
+#define C_ERR       0xF38BA8
+
+/* =========================================================================
+ *  Fonts: every enabled Montserrat size is found at compile time
+ * ========================================================================= */
+typedef struct {
+    uint8_t          px;
+    const lv_font_t *font;
+} font_entry_t;
+
+static const font_entry_t FONTS[] = {
+#if LV_FONT_MONTSERRAT_8
+    { 8, &lv_font_montserrat_8 },
+#endif
+#if LV_FONT_MONTSERRAT_10
+    { 10, &lv_font_montserrat_10 },
+#endif
+#if LV_FONT_MONTSERRAT_12
+    { 12, &lv_font_montserrat_12 },
+#endif
+#if LV_FONT_MONTSERRAT_14
+    { 14, &lv_font_montserrat_14 },
+#endif
+#if LV_FONT_MONTSERRAT_16
+    { 16, &lv_font_montserrat_16 },
+#endif
+#if LV_FONT_MONTSERRAT_18
+    { 18, &lv_font_montserrat_18 },
+#endif
+#if LV_FONT_MONTSERRAT_20
+    { 20, &lv_font_montserrat_20 },
+#endif
+#if LV_FONT_MONTSERRAT_22
+    { 22, &lv_font_montserrat_22 },
+#endif
+#if LV_FONT_MONTSERRAT_24
+    { 24, &lv_font_montserrat_24 },
+#endif
+#if LV_FONT_MONTSERRAT_26
+    { 26, &lv_font_montserrat_26 },
+#endif
+#if LV_FONT_MONTSERRAT_28
+    { 28, &lv_font_montserrat_28 },
+#endif
+#if LV_FONT_MONTSERRAT_30
+    { 30, &lv_font_montserrat_30 },
+#endif
+#if LV_FONT_MONTSERRAT_32
+    { 32, &lv_font_montserrat_32 },
+#endif
+#if LV_FONT_MONTSERRAT_36
+    { 36, &lv_font_montserrat_36 },
+#endif
+#if LV_FONT_MONTSERRAT_40
+    { 40, &lv_font_montserrat_40 },
+#endif
+#if LV_FONT_MONTSERRAT_44
+    { 44, &lv_font_montserrat_44 },
+#endif
+#if LV_FONT_MONTSERRAT_48
+    { 48, &lv_font_montserrat_48 },
+#endif
+    { 0, NULL } /* end marker */
+};
+#define FONT_COUNT ((int)(sizeof(FONTS) / sizeof(FONTS[0])) - 1)
+
+const lv_font_t *scanner_config_get_font(uint8_t px) {
+    if (FONT_COUNT == 0) return LV_FONT_DEFAULT;
+    const lv_font_t *best = FONTS[0].font;
+    for (int i = 0; i < FONT_COUNT; i++) {
+        if (FONTS[i].px <= px) best = FONTS[i].font;
+    }
+    return best;
+}
+
+/* Kiosk text-size choices: up to 6 enabled sizes between 10 and 48 px */
+#define SIZE_OPT_MAX 6
+static uint8_t s_size_px[SIZE_OPT_MAX];
+static char s_size_txt[SIZE_OPT_MAX][6];
+static const char *s_size_map[SIZE_OPT_MAX + 1];
+static int s_size_count = 0;
+
+static void build_size_options(void) {
+    uint8_t cand[32];
+    int n = 0;
+    for (int i = 0; i < FONT_COUNT && n < 32; i++) {
+        if (FONTS[i].px >= 10 && FONTS[i].px <= 48) cand[n++] = FONTS[i].px;
+    }
+    if (n == 0) {
+        cand[n++] = 14;
+    }
+    s_size_count = (n > SIZE_OPT_MAX) ? SIZE_OPT_MAX : n;
+    for (int i = 0; i < s_size_count; i++) {
+        int idx = (s_size_count == 1) ? 0 : (i * (n - 1)) / (s_size_count - 1); /* spread evenly */
+        s_size_px[i] = cand[idx];
+        snprintf(s_size_txt[i], sizeof(s_size_txt[i]), "%u", (unsigned)cand[idx]);
+        s_size_map[i] = s_size_txt[i];
+    }
+    s_size_map[s_size_count] = "";
+}
+
+static int size_index_for_px(uint8_t px) {
+    int best = 0;
+    for (int i = 0; i < s_size_count; i++) {
+        if (s_size_px[i] <= px) best = i;
+    }
+    return best;
+}
+
+/* =========================================================================
+ *  State
+ * ========================================================================= */
+typedef enum {
+    COLOR_BG = 0,
+    COLOR_SURFACE,
+    COLOR_ACCENT,
+    COLOR_TEXT,
+    COLOR_TARGET_COUNT
+} color_target_t;
+
+static const char *const COLOR_NAMES[COLOR_TARGET_COUNT] = { "Background", "Card", "Accent", "Text" };
+static const char *const COLOR_HINTS[COLOR_TARGET_COUNT] = {
+    "Behind everything", "Behind the scanned code", "Card border and highlights", "Code and labels"
+};
+
+typedef enum {
+    CONFIRM_FACTORY_RESET = 0,
+    CONFIRM_BAUD,
+    CONFIRM_DISPLAY_DEFAULTS
+} confirm_action_t;
+
+static scanner_config_ctx_t *s_ctx = NULL;
+static lv_obj_t *s_cfg_scr = NULL;
+static lv_obj_t *s_return_scr = NULL;
+static lv_obj_t *s_tabview = NULL;
+static bool s_dirty = false;
+
+/* Scale: 1.0 on 480x320 */
+static float s_scale = 1.0f;
+#define SC(v) ((int32_t)((v) * s_scale + 0.5f))
+static const lv_font_t *s_font_small;
+static const lv_font_t *s_font_body;
+static const lv_font_t *s_font_title;
+
+/* Widgets that need refreshing after a change */
+static lv_obj_t *s_header_led;
+static lv_obj_t *s_header_status;
+static lv_obj_t *s_lbl_mode_desc;
+static lv_obj_t *s_lbl_interval_desc;
+static lv_obj_t *s_seg_mode;
+static lv_obj_t *s_seg_interval;
+static lv_obj_t *s_seg_beep;
+static lv_obj_t *s_seg_baud;
+static lv_obj_t *s_lbl_conn_sub;
+static lv_obj_t *s_preview_bg;
+static lv_obj_t *s_preview_card;
+static lv_obj_t *s_preview_hint;
+static lv_obj_t *s_preview_code;
+static lv_obj_t *s_swatch[COLOR_TARGET_COUNT];
+static lv_obj_t *s_swatch_lbl[COLOR_TARGET_COUNT];
+static lv_obj_t *s_theme_chip[THEME_COUNT];
+
+/* Overlays (on lv_layer_top) */
+static lv_obj_t *s_toast = NULL;
+static lv_obj_t *s_confirm = NULL;
+static confirm_action_t s_confirm_action;
+static int s_confirm_arg;
+
+/* Colour picker */
+static lv_obj_t *s_picker = NULL;
+static lv_obj_t *s_picker_preview;
+static lv_obj_t *s_picker_hex_lbl;
+static lv_obj_t *s_sl_h, *s_sl_s, *s_sl_v;
+static lv_obj_t *s_pal_btn[PALETTE_COUNT];
+static color_target_t s_picker_target;
+static uint32_t s_picker_hex;
+
+static void build_screen(int active_tab);
+static void reset_widget_refs(void);
+
+/* =========================================================================
+ *  Small helpers
+ * ========================================================================= */
+static uint32_t color_to_hex(lv_color_t c) {
+    return ((uint32_t)c.red << 16) | ((uint32_t)c.green << 8) | (uint32_t)c.blue;
+}
+
+/* Dark or light text, whichever is easier to read on bg_hex */
+static uint32_t contrast_text(uint32_t bg_hex) {
+    uint32_t r = (bg_hex >> 16) & 0xFF, g = (bg_hex >> 8) & 0xFF, b = bg_hex & 0xFF;
+    return ((r * 299 + g * 587 + b * 114) / 1000 > 150) ? 0x11111B : 0xF8FAFC;
+}
+
+static uint32_t *color_field(color_target_t t) {
+    switch (t) {
+        case COLOR_BG:      return &s_ctx->ui_style.bg_color_hex;
+        case COLOR_SURFACE: return &s_ctx->ui_style.surface_color_hex;
+        case COLOR_ACCENT:  return &s_ctx->ui_style.accent_color_hex;
+        case COLOR_TEXT:
+        default:            return &s_ctx->ui_style.text_color_hex;
+    }
+}
+
+static void notify_style_changed(void) {
+    s_dirty = true;
+    if (s_ctx && s_ctx->on_style_changed) s_ctx->on_style_changed(s_ctx);
+}
+
+/* Transparent container with no padding or border, used for layout */
+static lv_obj_t *make_plain(lv_obj_t *parent) {
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_size(o, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    obj_set_scrollable(o, false);
+    obj_set_clickable(o, false);
+    return o;
+}
+
+static lv_obj_t *make_label(lv_obj_t *parent, const char *txt, const lv_font_t *font, uint32_t color) {
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    return l;
+}
+
+static lv_obj_t *make_button(lv_obj_t *parent, const char *txt, uint32_t bg, uint32_t fg,
+                             lv_event_cb_t cb, void *user_data) {
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_height(btn, SC(36));
+    lv_obj_set_style_radius(btn, SC(10), 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(C_BORDER), LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(btn, lv_color_hex(fg), 0);
+    lv_obj_set_style_text_color(btn, lv_color_hex(C_MUTED), LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(btn, LV_OPA_TRANSP, LV_STATE_DISABLED); /* no theme grey-out */
+    lv_obj_set_style_bg_opa(btn, LV_OPA_50, LV_STATE_DISABLED);
+    lv_obj_set_style_pad_hor(btn, SC(14), 0);
+    if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+    lv_obj_t *l = lv_label_create(btn);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_font(l, s_font_body, 0);
+    lv_obj_center(l);
+    return btn;
+}
+
+/* Small coloured tag such as "NOT SET UP" */
+static lv_obj_t *make_badge(lv_obj_t *parent, const char *txt, uint32_t color) {
+    lv_obj_t *b = make_plain(parent);
+    lv_obj_set_style_bg_opa(b, LV_OPA_20, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(b, SC(6), 0);
+    lv_obj_set_style_pad_ver(b, SC(1), 0);
+    make_label(b, txt, s_font_small, color);
+    return b;
+}
+
+/* =========================================================================
+ *  Toasts (short messages at the bottom of the screen)
+ * ========================================================================= */
+typedef enum { TOAST_OK, TOAST_INFO, TOAST_WARN, TOAST_ERR } toast_kind_t;
+
+static void toast_deleted_cb(lv_event_t *e) {
+    if (lv_event_get_target_obj(e) == s_toast) s_toast = NULL;
+}
+
+/* Two separate exec callbacks, so the fade-in and fade-out animations don't replace each other */
+static void toast_fade_in_exec(void *obj, int32_t v) {
+    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
+}
+static void toast_fade_out_exec(void *obj, int32_t v) {
+    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
+}
+static void toast_fade_out_done(lv_anim_t *a) {
+    lv_obj_delete_async((lv_obj_t *)lv_anim_get_user_data(a));
+}
+
+static void toast_show(toast_kind_t kind, const char *fmt, ...) {
+    char buf[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    if (s_toast) {
+        lv_obj_delete(s_toast);
+        s_toast = NULL;
+    }
+
+    static const uint32_t colors[] = { C_OK, C_ACCENT, C_WARN, C_ERR };
+    static const char *const icons[] = { LV_SYMBOL_OK, LV_SYMBOL_BELL, LV_SYMBOL_WARNING, LV_SYMBOL_CLOSE };
+
+    s_toast = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_toast);
+    lv_obj_set_size(s_toast, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(s_toast, lv_pct(90), 0);
+    lv_obj_set_style_bg_opa(s_toast, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_toast, lv_color_hex(C_CARD_HI), 0);
+    lv_obj_set_style_border_side(s_toast, LV_BORDER_SIDE_LEFT, 0);
+    lv_obj_set_style_border_width(s_toast, SC(4), 0);
+    lv_obj_set_style_border_color(s_toast, lv_color_hex(colors[kind]), 0);
+    lv_obj_set_style_radius(s_toast, SC(10), 0);
+    lv_obj_set_style_shadow_width(s_toast, SC(16), 0);
+    lv_obj_set_style_shadow_opa(s_toast, LV_OPA_50, 0);
+    lv_obj_set_style_shadow_color(s_toast, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_pad_hor(s_toast, SC(12), 0);
+    lv_obj_set_style_pad_ver(s_toast, SC(8), 0);
+    lv_obj_set_style_pad_column(s_toast, SC(8), 0);
+    lv_obj_set_flex_flow(s_toast, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_toast, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    obj_set_clickable(s_toast, false);
+    lv_obj_align(s_toast, LV_ALIGN_BOTTOM_MID, 0, -SC(10));
+
+    make_label(s_toast, icons[kind], s_font_body, colors[kind]);
+    lv_obj_t *l = make_label(s_toast, buf, s_font_body, C_TEXT);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+
+    lv_obj_add_event_cb(s_toast, toast_deleted_cb, LV_EVENT_DELETE, NULL);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_toast);
+    lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_duration(&a, 150);
+    lv_anim_set_exec_cb(&a, toast_fade_in_exec);
+    lv_anim_start(&a);
+
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_toast);
+    lv_anim_set_values(&a, LV_OPA_COVER, LV_OPA_TRANSP);
+    lv_anim_set_duration(&a, 300);
+    lv_anim_set_delay(&a, kind == TOAST_ERR ? 2800 : 1800);
+    lv_anim_set_early_apply(&a, false);
+    lv_anim_set_user_data(&a, s_toast);
+    lv_anim_set_exec_cb(&a, toast_fade_out_exec);
+    lv_anim_set_completed_cb(&a, toast_fade_out_done);
+    lv_anim_start(&a);
+}
+
+/* =========================================================================
+ *  Serial
+ * ========================================================================= */
+static void apply_host_baud_rate(int fd, scanner_baud_rate_t baud) {
+    if (fd < 0) return;
+    struct termios tty;
+    if (tcgetattr(fd, &tty) != 0) return;
+    speed_t speed = (baud == SCANNER_BAUD_115200) ? B115200 : B9600;
+    cfsetispeed(&tty, speed);
+    cfsetospeed(&tty, speed);
+    tcsetattr(fd, TCSANOW, &tty);
+}
+
+bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc) {
+    if (!ctx || ctx->serial_fd < 0 || !cmd || len == 0) {
+        if (s_cfg_scr) toast_show(TOAST_ERR, "Scanner not connected");
+        return false;
+    }
+    ssize_t written = write(ctx->serial_fd, cmd, len);
+    tcdrain(ctx->serial_fd);
+    usleep(30000);
+    if (written != (ssize_t)len) {
+        if (s_cfg_scr) toast_show(TOAST_ERR, "Send failed: %s", desc ? desc : "command");
+        return false;
+    }
+    return true;
+}
+
+/* Send a command and show the result as a toast. Returns true if the scanner got it. */
+static bool send_cmd(const scanner_cmd_t *cmd, const char *fmt, ...) {
+    char desc[64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(desc, sizeof(desc), fmt, ap);
+    va_end(ap);
+
+    if (!cmd_available(cmd)) {
+        toast_show(TOAST_WARN, "%s: command not set up", desc);
+        return false;
+    }
+    if (!scanner_send_raw_cmd(s_ctx, cmd->data, cmd->len, desc)) return false;
+    s_dirty = true;
+    toast_show(TOAST_OK, "%s", desc);
+    return true;
+}
+
+size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended, uint8_t *out, size_t out_size) {
+    size_t n = extended ? 10 : 9;
+    if (!out || out_size < n) return 0;
+    size_t i = 0;
+    out[i++] = (uint8_t)(n - 2); /* length byte: everything except the 2-byte checksum */
+    out[i++] = 0xC6;             /* opcode: PARAM_SEND */
+    out[i++] = 0x04;             /* message source: host */
+    out[i++] = 0x08;             /* status: permanent change */
+    out[i++] = 0x00;             /* beep code: none */
+    if (extended) out[i++] = 0xF2;
+    out[i++] = param;
+    out[i++] = value;
+    uint16_t sum = 0;
+    for (size_t k = 0; k < i; k++) sum = (uint16_t)(sum + out[k]);
+    uint16_t chk = (uint16_t)(0x10000u - sum);
+    out[i++] = (uint8_t)(chk >> 8);
+    out[i++] = (uint8_t)(chk & 0xFF);
+    return i;
+}
+
+/* =========================================================================
+ *  Segmented control (button matrix that looks like an iOS/Material segmented button)
+ * ========================================================================= */
+static lv_obj_t *seg_create(lv_obj_t *parent, const char *const *map, uint32_t rows,
+                            uint32_t selected, lv_event_cb_t cb) {
+    lv_obj_t *bm = lv_buttonmatrix_create(parent);
+    lv_buttonmatrix_set_map(bm, map);
+    lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_NO_REPEAT);
+    lv_buttonmatrix_set_one_checked(bm, true);
+    lv_buttonmatrix_set_button_ctrl(bm, selected, LV_BUTTONMATRIX_CTRL_CHECKED);
+
+    int32_t pad = SC(3), gap = SC(3), item_h = SC(30);
+    lv_obj_set_width(bm, lv_pct(100));
+    lv_obj_set_height(bm, (int32_t)rows * item_h + ((int32_t)rows - 1) * gap + 2 * pad);
+
+    lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bm, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(bm, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(bm, SC(10), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(bm, pad, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(bm, gap, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(bm, gap, LV_PART_MAIN);
+    lv_obj_set_style_outline_width(bm, 0, LV_PART_MAIN | LV_STATE_FOCUSED);
+    lv_obj_set_style_outline_width(bm, 0, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
+
+    lv_obj_set_style_radius(bm, SC(8), LV_PART_ITEMS);
+    lv_obj_set_style_shadow_width(bm, 0, LV_PART_ITEMS);
+    lv_obj_set_style_border_width(bm, 0, LV_PART_ITEMS);
+    lv_obj_set_style_text_font(bm, s_font_body, LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(bm, LV_OPA_TRANSP, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(bm, lv_color_hex(C_SUBTEXT), LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(bm, lv_color_hex(C_CARD_HI), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(bm, lv_color_hex(C_ACCENT), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(bm, lv_color_hex(C_ON_ACCENT), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_opa(bm, LV_OPA_TRANSP, LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(bm, lv_color_hex(C_BORDER), LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(bm, lv_color_hex(C_CARD_HI), LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(bm, lv_color_hex(C_SUBTEXT), LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DISABLED);
+
+    lv_obj_add_event_cb(bm, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return bm;
+}
+
+static void seg_select(lv_obj_t *bm, uint32_t idx) {
+    if (bm) lv_buttonmatrix_set_button_ctrl(bm, idx, LV_BUTTONMATRIX_CTRL_CHECKED);
+}
+
+/* =========================================================================
+ *  Cards and rows
+ * ========================================================================= */
+static lv_obj_t *make_page(lv_obj_t *tab) {
+    lv_obj_set_style_pad_all(tab, SC(8), 0);
+    lv_obj_set_style_pad_row(tab, SC(4), 0);
+    lv_obj_set_flex_flow(tab, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(tab, LV_SCROLLBAR_MODE_ACTIVE);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_TRANSP, 0);
+    return tab;
+}
+
+/* Small accent heading followed by a rounded card. Returns the card. */
+static lv_obj_t *make_section(lv_obj_t *page, const char *title) {
+    lv_obj_t *hdr = make_label(page, title, s_font_small, C_ACCENT);
+    lv_obj_set_style_text_letter_space(hdr, 1, 0);
+    lv_obj_set_style_pad_left(hdr, SC(4), 0);
+    if (lv_obj_get_child_count(page) > 1) lv_obj_set_style_margin_top(hdr, SC(8), 0);
+
+    lv_obj_t *card = lv_obj_create(page);
+    lv_obj_set_size(card, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(card, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 0, 0);
+    lv_obj_set_style_radius(card, SC(12), 0);
+    lv_obj_set_style_pad_all(card, SC(8), 0);
+    lv_obj_set_style_pad_row(card, SC(6), 0);
+    lv_obj_set_style_shadow_width(card, 0, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    obj_set_scrollable(card, false);
+    return card;
+}
+
+/* A row: [title + subtitle] [control]. Returns the row; add the control to it.
+ * If not_setup is true, a "NOT SET UP" badge goes next to the title. */
+static lv_obj_t *make_row(lv_obj_t *card, const char *title, const char *subtitle,
+                          bool not_setup, lv_obj_t **out_sub) {
+    lv_obj_t *row = make_plain(card);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_style_min_height(row, SC(36), 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, SC(8), 0);
+
+    if (lv_obj_get_child_count(card) > 1) { /* thin line between rows */
+        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_TOP, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(C_BORDER), 0);
+        lv_obj_set_style_border_opa(row, LV_OPA_50, 0);
+        lv_obj_set_style_pad_top(row, SC(6), 0);
+    }
+
+    lv_obj_t *col = make_plain(row);
+    lv_obj_set_flex_grow(col, 1);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(col, SC(1), 0);
+
+    lv_obj_t *line = make_plain(col);
+    lv_obj_set_flex_flow(line, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(line, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(line, SC(6), 0);
+    make_label(line, title, s_font_body, not_setup ? C_MUTED : C_TEXT);
+    if (not_setup) make_badge(line, "NOT SET UP", C_WARN);
+
+    lv_obj_t *sub = NULL;
+    if (subtitle) {
+        sub = make_label(col, subtitle, s_font_small, C_MUTED);
+        lv_obj_set_width(sub, lv_pct(100));
+        lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
+    }
+    if (out_sub) *out_sub = sub;
+    return row;
+}
+
+static lv_obj_t *make_switch(lv_obj_t *row, bool checked, bool enabled, lv_event_cb_t cb) {
+    lv_obj_t *sw = lv_switch_create(row);
+    lv_obj_set_size(sw, SC(46), SC(26));
+    lv_obj_set_style_bg_color(sw, lv_color_hex(C_CARD_HI), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(C_ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sw, -SC(2), LV_PART_KNOB);
+    if (checked) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    if (!enabled) lv_obj_add_state(sw, LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_INDICATOR | LV_STATE_DISABLED);
+    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_KNOB | LV_STATE_DISABLED);
+    lv_obj_set_style_opa(sw, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sw;
+}
+
+/* Undo a switch change, e.g. when the scanner did not get the command */
+static void switch_revert(lv_obj_t *sw, bool checked) {
+    if (checked) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    else lv_obj_remove_state(sw, LV_STATE_CHECKED);
+}
+
+/* =========================================================================
+ *  Confirm dialog (lv_msgbox)
+ * ========================================================================= */
+static void apply_factory_reset(void);
+static void apply_baud(scanner_baud_rate_t baud);
+static void apply_display_defaults(void);
+
+static void confirm_close(void) {
+    if (s_confirm) {
+        lv_msgbox_close_async(s_confirm);
+        s_confirm = NULL;
+    }
+}
+
+static void confirm_btn_cb(lv_event_t *e) {
+    bool ok = (bool)(intptr_t)lv_event_get_user_data(e);
+    confirm_action_t action = s_confirm_action;
+    int arg = s_confirm_arg;
+    confirm_close();
+
+    if (!ok) {
+        if (action == CONFIRM_BAUD) seg_select(s_seg_baud, (uint32_t)s_ctx->baud_rate); /* undo */
+        return;
+    }
+    switch (action) {
+        case CONFIRM_FACTORY_RESET:    apply_factory_reset(); break;
+        case CONFIRM_BAUD:             apply_baud((scanner_baud_rate_t)arg); break;
+        case CONFIRM_DISPLAY_DEFAULTS: apply_display_defaults(); break;
+    }
+}
+
+static void confirm_show(const char *title, const char *text, const char *ok_txt, bool danger,
+                         confirm_action_t action, int arg) {
+    confirm_close();
+    s_confirm_action = action;
+    s_confirm_arg = arg;
+
+    s_confirm = lv_msgbox_create(NULL); /* NULL = modal, dims the screen behind */
+    lv_obj_set_width(s_confirm, LV_MIN(SC(340), lv_display_get_horizontal_resolution(NULL) - SC(24)));
+    lv_obj_set_style_bg_color(s_confirm, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_radius(s_confirm, SC(14), 0);
+    lv_obj_set_style_pad_all(s_confirm, SC(6), 0);
+    lv_obj_set_style_border_width(s_confirm, 1, 0);
+    lv_obj_set_style_border_color(s_confirm, lv_color_hex(C_BORDER), 0);
+
+    lv_obj_t *lt = lv_msgbox_add_title(s_confirm, title);
+    lv_obj_set_style_text_font(lt, s_font_title, 0);
+    lv_obj_set_style_text_color(lt, lv_color_hex(danger ? C_ERR : C_TEXT), 0);
+    lv_obj_t *header = lv_obj_get_parent(lt);
+    if (header) lv_obj_set_style_bg_opa(header, LV_OPA_TRANSP, 0);
+
+    lv_obj_t *lx = lv_msgbox_add_text(s_confirm, text);
+    lv_obj_set_style_text_font(lx, s_font_body, 0);
+    lv_obj_set_style_text_color(lx, lv_color_hex(C_SUBTEXT), 0);
+
+    lv_obj_t *b_cancel = lv_msgbox_add_footer_button(s_confirm, "Cancel");
+    lv_obj_t *b_ok = lv_msgbox_add_footer_button(s_confirm, ok_txt);
+    lv_obj_t *footer = lv_obj_get_parent(b_ok);
+    if (footer) lv_obj_set_style_bg_opa(footer, LV_OPA_TRANSP, 0);
+
+    lv_obj_t *btns[2] = { b_cancel, b_ok };
+    for (int i = 0; i < 2; i++) {
+        lv_obj_set_flex_grow(btns[i], 1);
+        lv_obj_set_height(btns[i], SC(36));
+        lv_obj_set_style_radius(btns[i], SC(10), 0);
+        lv_obj_set_style_shadow_width(btns[i], 0, 0);
+        lv_obj_set_style_text_font(btns[i], s_font_body, 0);
+        lv_obj_add_event_cb(btns[i], confirm_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(i == 1));
+    }
+    lv_obj_set_style_bg_color(b_cancel, lv_color_hex(C_CARD_HI), 0);
+    lv_obj_set_style_text_color(b_cancel, lv_color_hex(C_TEXT), 0);
+    lv_obj_set_style_bg_color(b_ok, lv_color_hex(danger ? C_ERR : C_ACCENT), 0);
+    lv_obj_set_style_text_color(b_ok, lv_color_hex(C_ON_ACCENT), 0);
+}
+
+/* =========================================================================
+ *  Live preview & colour swatches
+ * ========================================================================= */
+static void refresh_display_widgets(void) {
+    if (!s_ctx) return;
+    const scanner_ui_style_t *st = &s_ctx->ui_style;
+    const lv_font_t *kf = scanner_config_get_font(st->text_size_px);
+
+    if (s_preview_bg) lv_obj_set_style_bg_color(s_preview_bg, lv_color_hex(st->bg_color_hex), 0);
+    if (s_preview_card) {
+        lv_obj_set_style_bg_color(s_preview_card, lv_color_hex(st->surface_color_hex), 0);
+        lv_obj_set_style_border_color(s_preview_card, lv_color_hex(st->accent_color_hex), 0);
+    }
+    if (s_preview_hint) {
+        lv_obj_set_style_text_color(s_preview_hint, lv_color_hex(st->text_color_hex), 0);
+        lv_obj_set_style_text_font(s_preview_hint, kf, 0);
+    }
+    if (s_preview_code) {
+        lv_obj_set_style_text_color(s_preview_code, lv_color_hex(st->text_color_hex), 0);
+        lv_obj_set_style_text_font(s_preview_code, kf, 0);
+    }
+    for (int i = 0; i < COLOR_TARGET_COUNT; i++) {
+        if (!s_swatch[i]) continue;
+        uint32_t hex = *color_field((color_target_t)i);
+        lv_obj_set_style_bg_color(s_swatch[i], lv_color_hex(hex), 0);
+        lv_label_set_text_fmt(s_swatch_lbl[i], "#%06X", (unsigned)hex);
+        lv_obj_set_style_text_color(s_swatch_lbl[i], lv_color_hex(contrast_text(hex)), 0);
+    }
+    for (int i = 0; i < THEME_COUNT; i++) {
+        if (!s_theme_chip[i]) continue;
+        const ui_theme_t *t = &THEMES[i];
+        bool sel = st->bg_color_hex == t->bg && st->surface_color_hex == t->surface &&
+                   st->accent_color_hex == t->accent && st->text_color_hex == t->text;
+        lv_obj_set_style_border_width(s_theme_chip[i], sel ? SC(3) : 1, 0);
+        lv_obj_set_style_border_color(s_theme_chip[i], lv_color_hex(sel ? C_ACCENT : C_BORDER), 0);
+    }
+}
+
+/* =========================================================================
+ *  Colour picker popup: palette + hue/saturation/brightness sliders
+ * ========================================================================= */
+static void picker_update_visuals(bool sync_sliders) {
+    if (!s_picker) return;
+    lv_color_t c = lv_color_hex(s_picker_hex);
+    lv_obj_set_style_bg_color(s_picker_preview, c, 0);
+    lv_label_set_text_fmt(s_picker_hex_lbl, "#%06X", (unsigned)s_picker_hex);
+    lv_obj_set_style_text_color(s_picker_hex_lbl, lv_color_hex(contrast_text(s_picker_hex)), 0);
+
+    if (sync_sliders) {
+        lv_color_hsv_t hsv = lv_color_to_hsv(c);
+        lv_slider_set_value(s_sl_h, hsv.h, LV_ANIM_OFF);
+        lv_slider_set_value(s_sl_s, hsv.s, LV_ANIM_OFF);
+        lv_slider_set_value(s_sl_v, hsv.v, LV_ANIM_OFF);
+    }
+    uint16_t h = (uint16_t)lv_slider_get_value(s_sl_h);
+    uint8_t s = (uint8_t)lv_slider_get_value(s_sl_s);
+    uint8_t v = (uint8_t)lv_slider_get_value(s_sl_v);
+
+    /* Saturation and brightness tracks show the range they cover */
+    lv_obj_set_style_bg_color(s_sl_s, lv_color_hsv_to_rgb(h, 0, v), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_color(s_sl_s, lv_color_hsv_to_rgb(h, 100, v), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_sl_v, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_color(s_sl_v, lv_color_hsv_to_rgb(h, s, 100), LV_PART_MAIN);
+
+    for (int i = 0; i < PALETTE_COUNT; i++) {
+        bool sel = (PALETTE[i] == s_picker_hex);
+        lv_obj_set_style_border_width(s_pal_btn[i], sel ? SC(3) : 1, 0);
+        lv_obj_set_style_border_color(s_pal_btn[i], lv_color_hex(sel ? 0xFFFFFF : C_BORDER), 0);
+    }
+}
+
+static void picker_close(void) {
+    if (s_picker) {
+        lv_obj_delete_async(s_picker);
+        s_picker = NULL;
+    }
+}
+
+static void picker_slider_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    uint16_t h = (uint16_t)lv_slider_get_value(s_sl_h);
+    uint8_t s = (uint8_t)lv_slider_get_value(s_sl_s);
+    uint8_t v = (uint8_t)lv_slider_get_value(s_sl_v);
+    s_picker_hex = color_to_hex(lv_color_hsv_to_rgb(h, s, v));
+    picker_update_visuals(false);
+}
+
+static void picker_palette_cb(lv_event_t *e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    s_picker_hex = PALETTE[idx];
+    picker_update_visuals(true);
+}
+
+static void picker_btn_cb(lv_event_t *e) {
+    bool apply = (bool)(intptr_t)lv_event_get_user_data(e);
+    if (apply && s_ctx) {
+        *color_field(s_picker_target) = s_picker_hex;
+        refresh_display_widgets();
+        notify_style_changed();
+        toast_show(TOAST_OK, "%s colour updated", COLOR_NAMES[s_picker_target]);
+    }
+    picker_close();
+}
+
+static lv_obj_t *picker_slider_row(lv_obj_t *parent, const char *name, int32_t max) {
+    lv_obj_t *row = make_plain(parent);
+    lv_obj_set_width(row, lv_pct(100));
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, SC(10), 0);
+
+    lv_obj_t *l = make_label(row, name, s_font_small, C_SUBTEXT);
+    lv_obj_set_width(l, SC(70));
+
+    /* Holder for the track drawing (rainbow for hue) and the slider on top */
+    lv_obj_t *holder = make_plain(row);
+    lv_obj_set_flex_grow(holder, 1);
+    lv_obj_set_height(holder, SC(22));
+
+    lv_obj_t *sl = lv_slider_create(holder);
+    lv_slider_set_range(sl, 0, max);
+    lv_obj_set_size(sl, lv_pct(100), SC(10));
+    lv_obj_center(sl);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_dir(sl, LV_GRAD_DIR_HOR, LV_PART_MAIN);
+    lv_obj_set_style_radius(sl, SC(5), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_border_color(sl, lv_color_hex(0x11111B), LV_PART_KNOB);
+    lv_obj_set_style_border_width(sl, SC(2), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, SC(5), LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(sl, SC(6), LV_PART_KNOB);
+    lv_obj_set_style_shadow_opa(sl, LV_OPA_50, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(sl, SC(8));
+    lv_obj_add_event_cb(sl, picker_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sl;
+}
+
+/* Hue track: 6 two-colour gradients in a row. Works with the default
+ * LV_GRADIENT_MAX_STOPS = 2. It sits behind the slider, which has a see-through track. */
+static void picker_make_hue_track(lv_obj_t *slider) {
+    lv_obj_t *holder = lv_obj_get_parent(slider);
+    lv_obj_t *strip = make_plain(holder);
+    lv_obj_set_size(strip, lv_pct(100), SC(10));
+    lv_obj_center(strip);
+    lv_obj_set_flex_flow(strip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_radius(strip, SC(5), 0);
+    lv_obj_set_style_clip_corner(strip, true, 0);
+    static const uint32_t hues[7] = { 0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0000FF, 0xFF00FF, 0xFF0000 };
+    for (int i = 0; i < 6; i++) {
+        lv_obj_t *seg = make_plain(strip);
+        lv_obj_set_height(seg, lv_pct(100));
+        lv_obj_set_flex_grow(seg, 1);
+        lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(seg, lv_color_hex(hues[i]), 0);
+        lv_obj_set_style_bg_grad_color(seg, lv_color_hex(hues[i + 1]), 0);
+        lv_obj_set_style_bg_grad_dir(seg, LV_GRAD_DIR_HOR, 0);
+    }
+    lv_obj_move_to_index(strip, 0); /* draw it first, under the slider */
+    lv_obj_set_style_bg_opa(slider, LV_OPA_TRANSP, LV_PART_MAIN);
+}
+
+static void picker_open(color_target_t target) {
+    if (!s_ctx || s_picker) return;
+    s_picker_target = target;
+    s_picker_hex = *color_field(target);
+
+    /* Full-screen dimmed backdrop that blocks touches to the screen behind */
+    s_picker = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_picker);
+    lv_obj_set_size(s_picker, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_opa(s_picker, LV_OPA_60, 0);
+    lv_obj_set_style_bg_color(s_picker, lv_color_hex(0x000000), 0);
+    obj_set_clickable(s_picker, true);
+
+    int32_t scr_w = lv_display_get_horizontal_resolution(NULL);
+    int32_t panel_w = LV_MIN(scr_w * 94 / 100, SC(460));
+    int32_t pad = SC(10), preview_w = SC(76);
+
+    lv_obj_t *panel = lv_obj_create(s_picker);
+    lv_obj_set_size(panel, panel_w, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(panel, lv_pct(96), 0);
+    lv_obj_center(panel);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(C_BORDER), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_radius(panel, SC(14), 0);
+    lv_obj_set_style_pad_all(panel, pad, 0);
+    lv_obj_set_style_pad_row(panel, SC(8), 0);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+
+    /* Header */
+    lv_obj_t *hdr = make_plain(panel);
+    lv_obj_set_width(hdr, lv_pct(100));
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *title = make_label(hdr, "", s_font_title, C_TEXT);
+    lv_label_set_text_fmt(title, "%s colour", COLOR_NAMES[target]);
+    make_label(hdr, COLOR_HINTS[target], s_font_small, C_MUTED);
+
+    /* Body: preview + palette */
+    lv_obj_t *body = make_plain(panel);
+    lv_obj_set_width(body, lv_pct(100));
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(body, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(body, SC(10), 0);
+
+    s_picker_preview = make_plain(body);
+    lv_obj_set_size(s_picker_preview, preview_w, SC(66));
+    lv_obj_set_style_bg_opa(s_picker_preview, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_picker_preview, SC(10), 0);
+    lv_obj_set_style_border_width(s_picker_preview, 1, 0);
+    lv_obj_set_style_border_color(s_picker_preview, lv_color_hex(C_BORDER), 0);
+    s_picker_hex_lbl = make_label(s_picker_preview, "", s_font_small, 0xFFFFFF);
+    lv_obj_center(s_picker_hex_lbl);
+
+    lv_obj_t *pal = make_plain(body);
+    lv_obj_set_width(pal, panel_w - 2 * pad - 2 - preview_w - SC(10)); /* fixed width so the swatches wrap */
+    lv_obj_set_flex_flow(pal, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(pal, SC(5), 0);
+    lv_obj_set_style_pad_column(pal, SC(5), 0);
+    for (int i = 0; i < PALETTE_COUNT; i++) {
+        lv_obj_t *b = lv_button_create(pal);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, SC(28), SC(28));
+        lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(PALETTE[i]), 0);
+        lv_obj_set_style_transform_scale(b, 230, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(b, picker_palette_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_pal_btn[i] = b;
+    }
+
+    /* Hue / saturation / brightness */
+    s_sl_h = picker_slider_row(panel, "Hue", 359);
+    picker_make_hue_track(s_sl_h);
+    s_sl_s = picker_slider_row(panel, "Saturation", 100);
+    s_sl_v = picker_slider_row(panel, "Brightness", 100);
+
+    /* Footer */
+    lv_obj_t *ftr = make_plain(panel);
+    lv_obj_set_width(ftr, lv_pct(100));
+    lv_obj_set_flex_flow(ftr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(ftr, SC(8), 0);
+    lv_obj_t *b_cancel = make_button(ftr, "Cancel", C_CARD_HI, C_TEXT, picker_btn_cb, (void *)(intptr_t)0);
+    lv_obj_t *b_apply = make_button(ftr, LV_SYMBOL_OK " Apply", C_ACCENT, C_ON_ACCENT, picker_btn_cb, (void *)(intptr_t)1);
+    lv_obj_set_flex_grow(b_cancel, 1);
+    lv_obj_set_flex_grow(b_apply, 1);
+
+    picker_update_visuals(true);
+}
+
+static void swatch_cb(lv_event_t *e) {
+    picker_open((color_target_t)(intptr_t)lv_event_get_user_data(e));
+}
+
+/* =========================================================================
+ *  Applying settings
+ * ========================================================================= */
+static void mode_cb(lv_event_t *e) {
+    lv_obj_t *bm = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
+    if (id >= SCANNER_MODE_COUNT || id == (uint32_t)s_ctx->read_mode) return;
+
+    if (send_cmd(MODE_CMDS[id], "Read mode: %s", MODE_NAMES[id])) {
+        s_ctx->read_mode = (scanner_read_mode_t)id;
+        lv_label_set_text(s_lbl_mode_desc, MODE_DESC[id]);
+    } else {
+        seg_select(bm, (uint32_t)s_ctx->read_mode);
+    }
+}
+
+static void set_interval_desc(scanner_same_code_interval_t iv) {
+    if (!s_lbl_interval_desc) return;
+    if (iv == SCANNER_INTERVAL_OFF) {
+        lv_label_set_text(s_lbl_interval_desc, "Every read is reported, even repeats of the same code.");
+    } else if (iv == SCANNER_INTERVAL_INF) {
+        lv_label_set_text(s_lbl_interval_desc, "A code is reported once, then ignored until a different code is read.");
+    } else {
+        lv_label_set_text_fmt(s_lbl_interval_desc, "The same code is ignored for %u s after it is read.",
+                              (unsigned)INTERVAL_SECS[iv]);
+    }
+}
+
+static void interval_cb(lv_event_t *e) {
+    lv_obj_t *bm = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
+    if (id >= SCANNER_INTERVAL_COUNT || id == (uint32_t)s_ctx->same_code_interval) return;
+
+    if (send_cmd(INTERVAL_CMDS[id], "Duplicate filter: %s", INTERVAL_MAP[id])) {
+        s_ctx->same_code_interval = (scanner_same_code_interval_t)id;
+        set_interval_desc(s_ctx->same_code_interval);
+    } else {
+        seg_select(bm, (uint32_t)s_ctx->same_code_interval);
+    }
+}
+
+static void beep_cb(lv_event_t *e) {
+    lv_obj_t *bm = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
+    if (id > 3 || id == s_ctx->buzzer_level) return;
+
+    if (send_cmd(BEEP_CMDS[id], "Beep volume: %s", BEEP_MAP[id])) {
+        s_ctx->buzzer_level = (uint8_t)id;
+    } else {
+        seg_select(bm, s_ctx->buzzer_level);
+    }
+}
+
+static void lighting_cb(lv_event_t *e) {
+    lv_obj_t *sw = lv_event_get_target_obj(e);
+    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    if (send_cmd(on ? &CMD_LIGHTING_ON : &CMD_LIGHTING_OFF, "Illumination %s", on ? "on" : "off")) {
+        s_ctx->lighting_enabled = on;
+    } else {
+        switch_revert(sw, s_ctx->lighting_enabled);
+    }
+}
+
+static void collimation_cb(lv_event_t *e) {
+    lv_obj_t *sw = lv_event_get_target_obj(e);
+    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    if (send_cmd(on ? &CMD_COLLIMATION_ON : &CMD_COLLIMATION_OFF, "Aiming light %s", on ? "on" : "off")) {
+        s_ctx->collimation_enabled = on;
+    } else {
+        switch_revert(sw, s_ctx->collimation_enabled);
+    }
+}
+
+static void prompt_cb(lv_event_t *e) {
+    lv_obj_t *sw = lv_event_get_target_obj(e);
+    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    if (send_cmd(on ? &CMD_PROMPT_ON : &CMD_PROMPT_OFF, "Good-read beep %s", on ? "on" : "off")) {
+        s_ctx->good_read_prompt_enabled = on;
+    } else {
+        switch_revert(sw, s_ctx->good_read_prompt_enabled);
+    }
+}
+
+static void update_conn_labels(void) {
+    bool ok = s_ctx && s_ctx->serial_fd >= 0;
+    if (s_header_led) {
+        lv_led_set_color(s_header_led, lv_color_hex(ok ? C_OK : C_ERR));
+        lv_led_on(s_header_led);
+    }
+    if (s_header_status) lv_label_set_text(s_header_status, ok ? "Connected" : "Offline");
+    if (s_lbl_conn_sub) {
+        if (ok) lv_label_set_text_fmt(s_lbl_conn_sub, "Connected at %s baud, 8N1", BAUD_NAMES[s_ctx->baud_rate]);
+        else lv_label_set_text(s_lbl_conn_sub, "Not connected. Check the cable and port.");
+    }
+}
+
+static void apply_baud(scanner_baud_rate_t baud) {
+    const scanner_cmd_t *cmd = (baud == SCANNER_BAUD_115200) ? &CMD_BAUD_115200 : &CMD_BAUD_9600;
+    if (send_cmd(cmd, "Baud rate: %s", BAUD_NAMES[baud])) {
+        s_ctx->baud_rate = baud;
+        apply_host_baud_rate(s_ctx->serial_fd, baud);
+    }
+    seg_select(s_seg_baud, (uint32_t)s_ctx->baud_rate);
+    update_conn_labels();
+}
+
+static void baud_cb(lv_event_t *e) {
+    lv_obj_t *bm = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
+    if (id >= SCANNER_BAUD_COUNT || id == (uint32_t)s_ctx->baud_rate) return;
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "The scanner and this kiosk will both switch to %s baud. "
+             "If the scanner can't use this speed, the connection will be lost until you switch back.",
+             BAUD_NAMES[id]);
+    confirm_show("Change baud rate?", msg, "Change", false, CONFIRM_BAUD, (int)id);
+}
+
+static void apply_factory_reset(void) {
+    if (!send_cmd(&CMD_FACTORY_RESET, "Scanner reset to factory settings")) return;
+    s_ctx->read_mode = SCANNER_MODE_TRIGGER;
+    s_ctx->same_code_interval = SCANNER_INTERVAL_OFF;
+    s_ctx->buzzer_level = 2;
+    s_ctx->lighting_enabled = true;
+    s_ctx->collimation_enabled = true;
+    s_ctx->good_read_prompt_enabled = true;
+    s_ctx->baud_rate = SCANNER_BAUD_9600;
+    apply_host_baud_rate(s_ctx->serial_fd, SCANNER_BAUD_9600);
+    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* show the new values */
+}
+
+static void apply_display_defaults(void) {
+    const ui_theme_t *t = &THEMES[0];
+    s_ctx->ui_style.bg_color_hex = t->bg;
+    s_ctx->ui_style.surface_color_hex = t->surface;
+    s_ctx->ui_style.accent_color_hex = t->accent;
+    s_ctx->ui_style.text_color_hex = t->text;
+    s_ctx->ui_style.text_size_px = 14;
+    s_ctx->result_hold_ms = 4000;
+    notify_style_changed();
+    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0);
+    toast_show(TOAST_OK, "Display settings restored");
+}
+
+static void factory_btn_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    confirm_show("Factory reset?",
+                 "All scanner settings go back to factory values. Display settings are not changed.",
+                 "Reset", true, CONFIRM_FACTORY_RESET, 0);
+}
+
+static void display_defaults_btn_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    confirm_show("Restore display?", "Colours, text size and hold time go back to their defaults.",
+                 "Restore", false, CONFIRM_DISPLAY_DEFAULTS, 0);
+}
+
+static void theme_cb(lv_event_t *e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    const ui_theme_t *t = &THEMES[idx];
+    s_ctx->ui_style.bg_color_hex = t->bg;
+    s_ctx->ui_style.surface_color_hex = t->surface;
+    s_ctx->ui_style.accent_color_hex = t->accent;
+    s_ctx->ui_style.text_color_hex = t->text;
+    refresh_display_widgets();
+    notify_style_changed();
+    toast_show(TOAST_OK, "Theme: %s", t->name);
+}
+
+static void text_size_cb(lv_event_t *e) {
+    uint32_t id = lv_buttonmatrix_get_selected_button(lv_event_get_target_obj(e));
+    if ((int)id >= s_size_count) return;
+    s_ctx->ui_style.text_size_px = s_size_px[id];
+    refresh_display_widgets();
+    notify_style_changed();
+}
+
+static void hold_cb(lv_event_t *e) {
+    uint32_t id = lv_buttonmatrix_get_selected_button(lv_event_get_target_obj(e));
+    if (id >= HOLD_OPT_COUNT) return;
+    s_ctx->result_hold_ms = HOLD_MS[id];
+    s_dirty = true;
+    if (HOLD_MS[id]) toast_show(TOAST_OK, "Result stays on screen for %u s", (unsigned)(HOLD_MS[id] / 1000));
+    else toast_show(TOAST_OK, "Result stays until the next scan");
+}
+
+/* =========================================================================
+ *  Pages
+ * ========================================================================= */
+static void build_scan_page(lv_obj_t *page) {
+    lv_obj_t *card = make_section(page, "READ MODE");
+    s_seg_mode = seg_create(card, MODE_MAP, 2, (uint32_t)s_ctx->read_mode, mode_cb);
+    s_lbl_mode_desc = make_label(card, MODE_DESC[s_ctx->read_mode], s_font_small, C_SUBTEXT);
+    lv_obj_set_width(s_lbl_mode_desc, lv_pct(100));
+    lv_label_set_long_mode(s_lbl_mode_desc, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_pad_left(s_lbl_mode_desc, SC(4), 0);
+
+    card = make_section(page, "DUPLICATE FILTER");
+    s_seg_interval = seg_create(card, INTERVAL_MAP, 1, (uint32_t)s_ctx->same_code_interval, interval_cb);
+    s_lbl_interval_desc = make_label(card, "", s_font_small, C_SUBTEXT);
+    lv_obj_set_width(s_lbl_interval_desc, lv_pct(100));
+    lv_label_set_long_mode(s_lbl_interval_desc, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_pad_left(s_lbl_interval_desc, SC(4), 0);
+    set_interval_desc(s_ctx->same_code_interval);
+}
+
+static void build_feedback_page(lv_obj_t *page) {
+    lv_obj_t *card = make_section(page, "BEEP");
+    s_seg_beep = seg_create(card, BEEP_MAP, 1, s_ctx->buzzer_level, beep_cb);
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!cmd_available(BEEP_CMDS[i])) lv_buttonmatrix_set_button_ctrl(s_seg_beep, i, LV_BUTTONMATRIX_CTRL_DISABLED);
+    }
+    bool prompt_ok = cmd_available(&CMD_PROMPT_ON) && cmd_available(&CMD_PROMPT_OFF);
+    lv_obj_t *row = make_row(card, "Good-read beep", "Beep when a code is read", !prompt_ok, NULL);
+    make_switch(row, s_ctx->good_read_prompt_enabled, prompt_ok, prompt_cb);
+
+    card = make_section(page, "LIGHTS");
+    row = make_row(card, "Illumination", "White light on the code while scanning", false, NULL);
+    make_switch(row, s_ctx->lighting_enabled, true, lighting_cb);
+    row = make_row(card, "Aiming light", "Red line that shows where to point", false, NULL);
+    make_switch(row, s_ctx->collimation_enabled, true, collimation_cb);
+}
+
+static void build_display_page(lv_obj_t *page) {
+    /* Live preview of the kiosk screen */
+    lv_obj_t *card = make_section(page, "PREVIEW");
+    s_preview_bg = make_plain(card);
+    lv_obj_set_size(s_preview_bg, lv_pct(100), SC(86));
+    lv_obj_set_style_bg_opa(s_preview_bg, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_preview_bg, SC(8), 0);
+    lv_obj_set_style_pad_all(s_preview_bg, SC(8), 0);
+
+    s_preview_card = make_plain(s_preview_bg);
+    lv_obj_set_size(s_preview_card, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_opa(s_preview_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_preview_card, 2, 0);
+    lv_obj_set_style_radius(s_preview_card, SC(10), 0);
+    lv_obj_set_flex_flow(s_preview_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_preview_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(s_preview_card, SC(2), 0);
+    s_preview_hint = lv_label_create(s_preview_card);
+    lv_label_set_text(s_preview_hint, "Scanned Code");
+    s_preview_code = lv_label_create(s_preview_card);
+    lv_label_set_text(s_preview_code, "4006381333931");
+
+    /* Theme presets */
+    card = make_section(page, "THEME");
+    lv_obj_t *chips = make_plain(card);
+    lv_obj_set_width(chips, lv_pct(100));
+    lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(chips, SC(6), 0);
+    lv_obj_set_style_pad_column(chips, SC(6), 0);
+    for (int i = 0; i < THEME_COUNT; i++) {
+        const ui_theme_t *t = &THEMES[i];
+        lv_obj_t *chip = lv_button_create(chips);
+        lv_obj_remove_style_all(chip);
+        lv_obj_set_size(chip, lv_pct(31), SC(40));
+        lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(chip, lv_color_hex(t->bg), 0);
+        lv_obj_set_style_radius(chip, SC(10), 0);
+        lv_obj_set_style_pad_hor(chip, SC(6), 0);
+        lv_obj_set_style_pad_column(chip, SC(6), 0);
+        lv_obj_set_style_transform_scale(chip, 240, LV_STATE_PRESSED);
+        lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(chip, theme_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *dot = make_plain(chip);
+        lv_obj_set_size(dot, SC(12), SC(12));
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(t->accent), 0);
+        lv_obj_set_style_border_width(dot, SC(2), 0);
+        lv_obj_set_style_border_color(dot, lv_color_hex(t->surface), 0);
+        make_label(chip, t->name, s_font_small, t->text);
+        s_theme_chip[i] = chip;
+    }
+
+    /* Individual colours */
+    card = make_section(page, "COLOURS");
+    for (int i = 0; i < COLOR_TARGET_COUNT; i++) {
+        lv_obj_t *row = make_row(card, COLOR_NAMES[i], COLOR_HINTS[i], false, NULL);
+        obj_set_clickable(row, true); /* tap anywhere on the row */
+        lv_obj_add_event_cb(row, swatch_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *sw = lv_button_create(row);
+        lv_obj_set_size(sw, SC(92), SC(30));
+        lv_obj_set_style_radius(sw, SC(8), 0);
+        lv_obj_set_style_shadow_width(sw, 0, 0);
+        lv_obj_set_style_border_width(sw, 1, 0);
+        lv_obj_set_style_border_color(sw, lv_color_hex(C_BORDER), 0);
+        lv_obj_add_event_cb(sw, swatch_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_swatch_lbl[i] = make_label(sw, "", s_font_small, 0xFFFFFF);
+        lv_obj_center(s_swatch_lbl[i]);
+        s_swatch[i] = sw;
+    }
+
+    /* Text size and how long a result stays on screen */
+    card = make_section(page, "TEXT & TIMING");
+    lv_obj_t *row = make_row(card, "Text size", "Size of the scanned code, in pixels", false, NULL);
+    LV_UNUSED(row);
+    seg_create(card, s_size_map, 1, (uint32_t)size_index_for_px(s_ctx->ui_style.text_size_px), text_size_cb);
+
+    row = make_row(card, "Show result for", "How long a scanned code stays on screen", false, NULL);
+    uint32_t hold_idx = 1;
+    for (uint32_t i = 0; i < HOLD_OPT_COUNT; i++) {
+        if (HOLD_MS[i] == s_ctx->result_hold_ms) hold_idx = i;
+    }
+    seg_create(card, HOLD_MAP, 1, hold_idx, hold_cb);
+
+    refresh_display_widgets();
+}
+
+static void build_system_page(lv_obj_t *page) {
+    lv_obj_t *card = make_section(page, "CONNECTION");
+    lv_obj_t *row = make_row(card, "Scanner port", "", false, &s_lbl_conn_sub);
+    LV_UNUSED(row);
+
+    bool baud_ok = cmd_available(&CMD_BAUD_9600) && cmd_available(&CMD_BAUD_115200);
+    make_row(card, "Baud rate", "Speed of the serial link", !baud_ok, NULL);
+    s_seg_baud = seg_create(card, BAUD_MAP, 1, (uint32_t)s_ctx->baud_rate, baud_cb);
+    if (!baud_ok) lv_obj_add_state(s_seg_baud, LV_STATE_DISABLED);
+    update_conn_labels();
+
+    card = make_section(page, "MAINTENANCE");
+    row = make_row(card, "Display defaults", "Default colours, text size and hold time", false, NULL);
+    make_button(row, LV_SYMBOL_REFRESH, C_CARD_HI, C_TEXT, display_defaults_btn_cb, NULL);
+
+    bool reset_ok = cmd_available(&CMD_FACTORY_RESET);
+    row = make_row(card, "Factory reset", "Put all scanner settings back to factory values", !reset_ok, NULL);
+    lv_obj_t *b = make_button(row, LV_SYMBOL_WARNING, C_ERR, C_ON_ACCENT, factory_btn_cb, NULL);
+    if (!reset_ok) lv_obj_add_state(b, LV_STATE_DISABLED);
+
+    card = make_section(page, "ABOUT");
+    char about[96];
+    snprintf(about, sizeof(about), "GM69 barcode scanner  |  LVGL %d.%d.%d",
+             LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH);
+    make_row(card, "YonuKiosk", about, false, NULL);
+}
+
+/* =========================================================================
+ *  Screen
+ * ========================================================================= */
+static void close_overlays(void) {
+    picker_close();
+    confirm_close();
+}
+
+static void back_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    if (!s_cfg_scr) return;
+    close_overlays();
+
+    if (s_dirty && s_ctx) {
+        if (scanner_config_save(s_ctx, SCANNER_CONFIG_FILE)) toast_show(TOAST_OK, "Settings saved");
+        else toast_show(TOAST_WARN, "Settings applied, but could not be saved");
+        s_dirty = false;
+    }
+    if (s_ctx && s_ctx->on_style_changed) s_ctx->on_style_changed(s_ctx);
+
+    lv_obj_t *old = s_cfg_scr;
+    s_cfg_scr = NULL;
+    reset_widget_refs();
+    if (s_return_scr) {
+        lv_screen_load_anim(s_return_scr, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 220, 0, true); /* true: delete settings screen */
+    } else {
+        lv_obj_delete_async(old);
+    }
+}
+
+static void style_tab_buttons(lv_obj_t *tv) {
+    lv_obj_t *bar = lv_tabview_get_tab_bar(tv);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(C_PANEL), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(bar, SC(4), 0);
+    lv_obj_set_style_pad_row(bar, SC(4), 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+
+    uint32_t n = lv_obj_get_child_count(bar);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *btn = lv_obj_get_child(bar, (int32_t)i);
+        lv_obj_set_style_radius(btn, SC(10), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(btn, lv_color_hex(C_MUTED), 0);
+        lv_obj_set_style_text_font(btn, s_font_small, 0);
+        lv_obj_set_style_border_width(btn, 0, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_CHECKED);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(C_CARD_HI), LV_STATE_CHECKED);
+        lv_obj_set_style_text_color(btn, lv_color_hex(C_ACCENT), LV_STATE_CHECKED);
+        lv_obj_set_style_border_width(btn, 0, LV_STATE_CHECKED);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(C_CARD), LV_STATE_PRESSED);
+        lv_obj_t *lbl = lv_obj_get_child(btn, 0);
+        if (lbl) lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    }
+}
+
+static void build_header(lv_obj_t *scr, int32_t header_h) {
+    lv_obj_t *hdr = make_plain(scr);
+    lv_obj_set_size(hdr, lv_pct(100), header_h);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(hdr, lv_color_hex(C_PANEL), 0);
+    lv_obj_set_style_pad_hor(hdr, SC(6), 0);
+    lv_obj_set_style_pad_column(hdr, SC(8), 0);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *back = make_button(hdr, LV_SYMBOL_LEFT, C_CARD_HI, C_TEXT, back_cb, NULL);
+    lv_obj_set_size(back, SC(44), header_h - SC(10));
+    lv_obj_set_style_pad_hor(back, 0, 0);
+    lv_obj_set_ext_click_area(back, SC(6));
+
+    lv_obj_t *col = make_plain(hdr);
+    lv_obj_set_flex_grow(col, 1);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    make_label(col, "Settings", s_font_title, C_TEXT);
+    make_label(col, "Scanner and display", s_font_small, C_MUTED);
+
+    lv_obj_t *chip = make_plain(hdr);
+    lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(chip, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_radius(chip, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(chip, SC(10), 0);
+    lv_obj_set_style_pad_ver(chip, SC(5), 0);
+    lv_obj_set_style_pad_column(chip, SC(6), 0);
+    lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    s_header_led = lv_led_create(chip);
+    lv_obj_set_size(s_header_led, SC(8), SC(8));
+    lv_obj_set_style_shadow_spread(s_header_led, SC(2), 0);
+    s_header_status = make_label(chip, "", s_font_small, C_TEXT);
+}
+
+static void reset_widget_refs(void) {
+    s_tabview = NULL;
+    s_header_led = s_header_status = NULL;
+    s_lbl_mode_desc = s_lbl_interval_desc = NULL;
+    s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
+    s_lbl_conn_sub = NULL;
+    s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
+    memset(s_swatch, 0, sizeof(s_swatch));
+    memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
+    memset(s_theme_chip, 0, sizeof(s_theme_chip));
+}
+
+/* Build (or rebuild) the settings screen and show the given tab. */
+static void build_screen(int active_tab) {
+    lv_obj_t *old = s_cfg_scr;
+    reset_widget_refs();
+
+    lv_display_t *disp = lv_display_get_default();
+    int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+    int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
+    float sx = (float)w / 480.0f, sy = (float)h / 320.0f;
+    s_scale = (sx < sy) ? sx : sy;
+    if (s_scale < 1.0f) s_scale = 1.0f;
+    s_font_small = scanner_config_get_font((uint8_t)SC(12));
+    s_font_body = scanner_config_get_font((uint8_t)SC(14));
+    s_font_title = scanner_config_get_font((uint8_t)SC(16));
+    build_size_options();
+
+    s_cfg_scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_cfg_scr, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_text_color(s_cfg_scr, lv_color_hex(C_TEXT), 0);
+    lv_obj_set_style_text_font(s_cfg_scr, s_font_body, 0);
+    obj_set_scrollable(s_cfg_scr, false);
+
+    int32_t header_h = SC(46);
+    build_header(s_cfg_scr, header_h);
+
+    s_tabview = lv_tabview_create(s_cfg_scr);
+    lv_tabview_set_tab_bar_position(s_tabview, LV_DIR_LEFT);
+    lv_tabview_set_tab_bar_size(s_tabview, SC(78));
+    lv_obj_set_size(s_tabview, w, h - header_h);
+    lv_obj_align(s_tabview, LV_ALIGN_TOP_LEFT, 0, header_h);
+    lv_obj_set_style_bg_color(s_tabview, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_radius(s_tabview, 0, 0);
+    lv_obj_set_style_border_width(s_tabview, 0, 0);
+    lv_obj_set_style_pad_all(s_tabview, 0, 0);
+
+    /* No swiping between tabs, so dragging a slider can't change the tab by accident */
+    obj_set_scrollable(lv_tabview_get_content(s_tabview), false);
+
+    lv_obj_t *t_scan = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_EYE_OPEN "\nScan"));
+    lv_obj_t *t_fb   = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_VOLUME_MAX "\nSound"));
+    lv_obj_t *t_disp = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_IMAGE "\nDisplay"));
+    lv_obj_t *t_sys  = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_SETTINGS "\nSystem"));
+    style_tab_buttons(s_tabview);
+
+    build_scan_page(t_scan);
+    build_feedback_page(t_fb);
+    build_display_page(t_disp);
+    build_system_page(t_sys);
+    update_conn_labels();
+
+    if (active_tab < 0 || active_tab > 3) active_tab = 0;
+    lv_tabview_set_active(s_tabview, (uint32_t)active_tab, LV_ANIM_OFF);
+
+    if (old) { /* rebuilding in place */
+        lv_screen_load(s_cfg_scr);
+        lv_obj_delete_async(old);
+    }
+}
+
+/* =========================================================================
+ *  Public API
+ * ========================================================================= */
+void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->serial_fd = serial_fd;
+    ctx->read_mode = SCANNER_MODE_TRIGGER;
+    ctx->same_code_interval = SCANNER_INTERVAL_OFF;
+    ctx->buzzer_level = 2;
+    ctx->lighting_enabled = true;
+    ctx->collimation_enabled = true;
+    ctx->good_read_prompt_enabled = true;
+    ctx->baud_rate = SCANNER_BAUD_9600;
+    ctx->terminator = SCANNER_TERM_CRLF;
+
+    ctx->ui_style.bg_color_hex = THEMES[0].bg;
+    ctx->ui_style.surface_color_hex = THEMES[0].surface;
+    ctx->ui_style.accent_color_hex = THEMES[0].accent;
+    ctx->ui_style.text_color_hex = THEMES[0].text;
+    ctx->ui_style.text_size_px = 14;
+    ctx->result_hold_ms = 4000;
+
+    scanner_config_load(ctx, SCANNER_CONFIG_FILE);
+
+    /* If a faster baud rate was saved, open the host side at that speed too */
+    if (ctx->baud_rate == SCANNER_BAUD_115200 && cmd_available(&CMD_BAUD_115200)) {
+        apply_host_baud_rate(serial_fd, ctx->baud_rate);
+    } else {
+        ctx->baud_rate = SCANNER_BAUD_9600;
+    }
+    s_ctx = ctx;
+}
+
+void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
+    if (ctx) ctx->serial_fd = serial_fd;
+}
+
+void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
+    if (!ctx || s_cfg_scr) return;
+    s_ctx = ctx;
+    s_return_scr = parent_scr ? parent_scr : lv_screen_active();
+    s_dirty = false;
+    build_screen(0);
+    lv_screen_load_anim(s_cfg_scr, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
+}
+
+bool scanner_config_is_open(void) {
+    return s_cfg_scr != NULL;
+}
+
+void scanner_config_notify_scan(const char *barcode) {
+    if (!s_cfg_scr || !barcode || !barcode[0]) return;
+    toast_show(TOAST_INFO, "Scanned: %s", barcode);
+}
+
+void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_scr) {
+    if (!ctx || !target_scr) return;
+    lv_obj_set_style_bg_color(target_scr, lv_color_hex(ctx->ui_style.bg_color_hex), 0);
+    lv_obj_set_style_text_color(target_scr, lv_color_hex(ctx->ui_style.text_color_hex), 0);
+}
+
+/* ---------- Saving and loading (key=value text file) ---------- */
+static void mkdir_parent(const char *path) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return;
+    *slash = '\0';
+    for (char *p = dir + 1; *p; p++) { /* like mkdir -p */
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(dir, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(dir, 0755);
+}
+
+bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
+    if (!ctx || !path) return false;
+    mkdir_parent(path);
+
+    char tmp[272];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return false;
+    fprintf(f, "# YonuKiosk settings (written automatically)\n");
+    fprintf(f, "read_mode=%d\n", (int)ctx->read_mode);
+    fprintf(f, "same_code_interval=%d\n", (int)ctx->same_code_interval);
+    fprintf(f, "buzzer_level=%u\n", (unsigned)ctx->buzzer_level);
+    fprintf(f, "lighting=%d\n", ctx->lighting_enabled ? 1 : 0);
+    fprintf(f, "collimation=%d\n", ctx->collimation_enabled ? 1 : 0);
+    fprintf(f, "good_read_prompt=%d\n", ctx->good_read_prompt_enabled ? 1 : 0);
+    fprintf(f, "baud_rate=%d\n", (int)ctx->baud_rate);
+    fprintf(f, "bg_color=%06X\n", (unsigned)ctx->ui_style.bg_color_hex);
+    fprintf(f, "surface_color=%06X\n", (unsigned)ctx->ui_style.surface_color_hex);
+    fprintf(f, "accent_color=%06X\n", (unsigned)ctx->ui_style.accent_color_hex);
+    fprintf(f, "text_color=%06X\n", (unsigned)ctx->ui_style.text_color_hex);
+    fprintf(f, "text_size_px=%u\n", (unsigned)ctx->ui_style.text_size_px);
+    fprintf(f, "result_hold_ms=%u\n", (unsigned)ctx->result_hold_ms);
+    bool ok = (fflush(f) == 0);
+    fsync(fileno(f));
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || rename(tmp, path) != 0) { /* write to .tmp then rename, so power loss can't leave a half-written file */
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
+    if (!ctx || !path) return false;
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+
+    char line[128], key[48], val[48];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || sscanf(line, " %47[^= ] = %47s", key, val) != 2) continue;
+        long n = strtol(val, NULL, 10);
+        uint32_t hex = (uint32_t)strtoul(val, NULL, 16) & 0xFFFFFFu;
+
+        if (!strcmp(key, "read_mode") && n >= 0 && n < SCANNER_MODE_COUNT) ctx->read_mode = (scanner_read_mode_t)n;
+        else if (!strcmp(key, "same_code_interval") && n >= 0 && n < SCANNER_INTERVAL_COUNT)
+            ctx->same_code_interval = (scanner_same_code_interval_t)n;
+        else if (!strcmp(key, "buzzer_level") && n >= 0 && n <= 3) ctx->buzzer_level = (uint8_t)n;
+        else if (!strcmp(key, "lighting")) ctx->lighting_enabled = (n != 0);
+        else if (!strcmp(key, "collimation")) ctx->collimation_enabled = (n != 0);
+        else if (!strcmp(key, "good_read_prompt")) ctx->good_read_prompt_enabled = (n != 0);
+        else if (!strcmp(key, "baud_rate") && n >= 0 && n < SCANNER_BAUD_COUNT) ctx->baud_rate = (scanner_baud_rate_t)n;
+        else if (!strcmp(key, "bg_color")) ctx->ui_style.bg_color_hex = hex;
+        else if (!strcmp(key, "surface_color")) ctx->ui_style.surface_color_hex = hex;
+        else if (!strcmp(key, "accent_color")) ctx->ui_style.accent_color_hex = hex;
+        else if (!strcmp(key, "text_color")) ctx->ui_style.text_color_hex = hex;
+        else if (!strcmp(key, "text_size_px") && n >= 8 && n <= 48) ctx->ui_style.text_size_px = (uint8_t)n;
+        else if (!strcmp(key, "result_hold_ms") && n >= 0 && n <= 600000) ctx->result_hold_ms = (uint32_t)n;
+    }
+    fclose(f);
+    return true;
+}
