@@ -383,6 +383,7 @@ static lv_obj_t *s_preview_bg;
 static lv_obj_t *s_preview_card;
 static lv_obj_t *s_preview_hint;
 static lv_obj_t *s_preview_code;
+static lv_obj_t *s_disp_scroller; /* scrolling part of the Display tab, under the pinned preview */
 static lv_obj_t *s_swatch[COLOR_TARGET_COUNT];
 static lv_obj_t *s_swatch_lbl[COLOR_TARGET_COUNT];
 static lv_obj_t *s_theme_chip[THEME_COUNT];
@@ -855,7 +856,7 @@ static void confirm_show(const char *title, const char *text, const char *ok_txt
     s_confirm_arg = arg;
 
     s_confirm = lv_msgbox_create(NULL); /* NULL = modal, dims the screen behind */
-    lv_obj_set_width(s_confirm, LV_MIN(SC(420), lv_display_get_horizontal_resolution(NULL) - SC(32)));
+    lv_obj_set_width(s_confirm, LV_MIN(SC(420), lv_display_get_horizontal_resolution(lv_display_get_default()) - SC(32)));
     lv_obj_set_style_bg_color(s_confirm, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_radius(s_confirm, SC(18), 0);
     lv_obj_set_style_pad_all(s_confirm, SC(12), 0);
@@ -905,12 +906,22 @@ static void refresh_display_widgets(void) {
     if (!s_ctx) return;
     const scanner_ui_style_t *st = &s_ctx->ui_style;
     if (s_preview_card) lv_obj_update_layout(s_preview_card); /* need real sizes to measure */
-    /* Same font the kiosk would use, shrunk if needed to fit the small preview box */
+    /* The preview is a miniature of the kiosk card: the code is scaled by
+     * (preview width / kiosk card width), so each text size keeps its real
+     * proportion and the difference between sizes is visible. */
+    lv_display_t *disp = lv_display_get_default();
+    int32_t W = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+    int32_t H = disp ? lv_display_get_vertical_resolution(disp) : 320;
     float ks = scanner_config_screen_scale(s_ctx);
-    int32_t want_px = st->text_size_px ? (int32_t)(st->text_size_px * ks) : 255; /* 0 = Auto */
-    const lv_font_t *kf = scanner_config_fit_font("4006381333931", want_px,
-                                                  s_preview_code ? lv_obj_get_content_width(s_preview_card) - SC(16) : 10000,
-                                                  SC(52));
+    bool kshort = (float)H / ks < 400.0f;                 /* same rules as the kiosk layout */
+    int32_t kiosk_w = W - 2 * (int32_t)((kshort ? 12 : 20) * ks) - 2 * (int32_t)((kshort ? 16 : 32) * ks);
+    int32_t prev_w = s_preview_card ? lv_obj_get_content_width(s_preview_card) - SC(12) : 100;
+    int32_t prev_h = s_preview_card ? lv_obj_get_content_height(s_preview_card)
+                                      - lv_font_get_line_height(s_font_small) - SC(4) : 40;
+    float mini = (kiosk_w > 0) ? (float)prev_w / (float)kiosk_w : 1.0f;
+    if (mini > 1.0f) mini = 1.0f;
+    int32_t want_px = st->text_size_px ? (int32_t)(st->text_size_px * ks * mini) : 255; /* 0 = Auto: fill */
+    const lv_font_t *kf = scanner_config_fit_font("4006381333931", LV_MAX(want_px, 1), prev_w, LV_MAX(prev_h, 10));
 
     if (s_preview_bg) lv_obj_set_style_bg_color(s_preview_bg, lv_color_hex(st->bg_color_hex), 0);
     if (s_preview_card) {
@@ -1087,8 +1098,8 @@ static void picker_open(color_target_t target) {
     lv_obj_set_style_bg_color(s_picker, lv_color_hex(0x000000), 0);
     obj_set_clickable(s_picker, true);
 
-    int32_t scr_w = lv_display_get_horizontal_resolution(NULL);
-    int32_t scr_h = lv_display_get_vertical_resolution(NULL);
+    int32_t scr_w = lv_display_get_horizontal_resolution(lv_display_get_default());
+    int32_t scr_h = lv_display_get_vertical_resolution(lv_display_get_default());
     int32_t margin = SC(12);
     int32_t panel_w = LV_MIN(scr_w - 2 * margin, SC(560));
     int32_t pad = SC(16);
@@ -1538,14 +1549,33 @@ static void build_sound_page(lv_obj_t *page) {
     switch_setting_row(card, &SW_STARTUP, "Beep when the scanner switches on");
 }
 
-static void build_display_page(lv_obj_t *page) {
-    /* Live preview of the kiosk screen */
-    lv_obj_t *card = make_section(page, "PREVIEW");
-    s_preview_bg = make_plain(card);
-    lv_obj_set_size(s_preview_bg, lv_pct(100), SC(112));
+static void build_display_page(lv_obj_t *tab) {
+    /* The tab itself doesn't scroll: the preview stays pinned at the top and the
+     * settings scroll underneath it, so every change can be seen as it's made. */
+    int32_t h = lv_display_get_vertical_resolution(lv_display_get_default());
+    bool short_scr = (float)h / s_scale < 400.0f;
+    lv_obj_set_style_pad_all(tab, 0, 0);
+    lv_obj_set_style_pad_row(tab, 0, 0);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_TRANSP, 0);
+    obj_set_scrollable(tab, false);
+    lv_obj_set_flex_flow(tab, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *pin = make_plain(tab);
+    lv_obj_set_width(pin, lv_pct(100));
+    lv_obj_set_style_pad_hor(pin, PAGE_PAD, 0);
+    lv_obj_set_style_pad_top(pin, short_scr ? SC(8) : SC(14), 0);
+    lv_obj_set_style_pad_bottom(pin, short_scr ? SC(8) : SC(12), 0);
+    lv_obj_set_style_bg_opa(pin, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(pin, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_border_side(pin, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_width(pin, 1, 0);
+    lv_obj_set_style_border_color(pin, lv_color_hex(C_BORDER), 0);
+
+    s_preview_bg = make_plain(pin);
+    lv_obj_set_size(s_preview_bg, lv_pct(100), short_scr ? SC(84) : SC(120));
     lv_obj_set_style_bg_opa(s_preview_bg, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_preview_bg, SC(12), 0);
-    lv_obj_set_style_pad_all(s_preview_bg, SC(12), 0);
+    lv_obj_set_style_pad_all(s_preview_bg, short_scr ? SC(8) : SC(12), 0);
 
     s_preview_card = make_plain(s_preview_bg);
     lv_obj_set_size(s_preview_card, lv_pct(100), lv_pct(100));
@@ -1561,6 +1591,15 @@ static void build_display_page(lv_obj_t *page) {
     s_preview_code = lv_label_create(s_preview_card);
     lv_label_set_text(s_preview_code, "4006381333931");
 
+    /* Settings scroll below the preview */
+    s_disp_scroller = lv_obj_create(tab);
+    lv_obj_remove_style_all(s_disp_scroller);
+    lv_obj_set_width(s_disp_scroller, lv_pct(100));
+    lv_obj_set_flex_grow(s_disp_scroller, 1);
+    obj_set_scrollable(s_disp_scroller, true);
+    lv_obj_t *page = make_page(s_disp_scroller, 3);
+    lv_obj_t *card;
+
     /* Theme presets */
     card = make_section(page, "THEME");
     lv_obj_t *chips = make_plain(card);
@@ -1569,7 +1608,7 @@ static void build_display_page(lv_obj_t *page) {
     lv_obj_set_style_pad_row(chips, SC(10), 0);
     lv_obj_set_style_pad_column(chips, SC(10), 0);
     /* Chip width from the real card width: 3 per row if they fit at 96 dp, else 2 */
-    int cols = LV_MIN(s_cols, 4);
+    int cols = LV_MIN(s_cols, 3);
     int32_t col_w = (cols > 1) ? (s_content_w - (cols - 1) * COL_GAP) / cols : s_content_w;
     int32_t inner_w = col_w - 2 * SC(16);
     int per_row = (inner_w >= 3 * SC(96) + 2 * SC(10)) ? 3 : 2;
@@ -1816,6 +1855,7 @@ static void reset_widget_refs(void) {
     s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
     s_lbl_conn_sub = NULL;
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
+    s_disp_scroller = NULL;
     memset(s_swatch, 0, sizeof(s_swatch));
     memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
@@ -1931,7 +1971,8 @@ static void build_screen(int active_tab) {
     /* When rebuilding (theme or size change), keep the page scrolled where it was */
     int32_t keep_scroll = 0;
     if (old && s_tabview) {
-        lv_obj_t *pg = lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
+        lv_obj_t *pg = (active_tab == 3 && s_disp_scroller) ? s_disp_scroller
+                                                            : lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
         if (pg) keep_scroll = lv_obj_get_scroll_y(pg);
     }
     reset_widget_refs();
@@ -1984,7 +2025,7 @@ static void build_screen(int active_tab) {
     lv_obj_t *t_scan   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[0]), 3);
     lv_obj_t *t_lights = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 3);
     lv_obj_t *t_sound  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 1);
-    lv_obj_t *t_disp   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[3]), 4);
+    lv_obj_t *t_disp   = lv_tabview_add_tab(s_tabview, TAB_NAMES[3]); /* laid out by build_display_page */
     lv_obj_t *t_sys    = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[4]), 4);
 
     build_scan_page(t_scan);
@@ -1997,7 +2038,8 @@ static void build_screen(int active_tab) {
     if (active_tab < 0 || active_tab >= TAB_COUNT) active_tab = 0;
     rail_select((uint32_t)active_tab);
     if (keep_scroll) {
-        lv_obj_t *pg = lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
+        lv_obj_t *pg = (active_tab == 3 && s_disp_scroller) ? s_disp_scroller
+                                                            : lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
         lv_obj_update_layout(s_cfg_scr);
         if (pg) lv_obj_scroll_to_y(pg, keep_scroll, LV_ANIM_OFF);
     }
