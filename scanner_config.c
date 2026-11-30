@@ -251,58 +251,31 @@ const lv_font_t *scanner_config_get_font(uint8_t px) {
     return best;
 }
 
-/* Kiosk text-size choices: up to 8 enabled sizes between 12 and 48 px, on two rows if more than 5 */
-#define SIZE_OPT_MAX 8
-static uint8_t s_size_px[SIZE_OPT_MAX];
-static char s_size_txt[SIZE_OPT_MAX][6];
-static const char *s_size_map[SIZE_OPT_MAX + 2]; /* + row break + end marker */
-static int s_size_count = 0;
-static uint32_t s_size_rows = 1;
+/* Kiosk text-size choices, in dp, so a choice looks the same on every screen.
+ * The kiosk shrinks long codes to fit, so big sizes are safe. */
+#define SIZE_OPT_COUNT 8
+static const uint8_t SIZE_DP[SIZE_OPT_COUNT] = { 0, 20, 24, 32, 40, 48, 64, 80 }; /* 0 = Auto: as big as fits */
+static const char *const SIZE_MAP[] = { "Auto", "20", "24", "32", "\n", "40", "48", "64", "80", "" };
 
-static void build_size_options(uint8_t current_px) {
-    uint8_t cand[32];
-    int n = 0;
-    for (int i = 0; i < FONT_COUNT && n < 32; i++) {
-        if (FONTS[i].px >= 12 && FONTS[i].px <= 48) cand[n++] = FONTS[i].px;
-    }
-    if (n == 0) cand[n++] = 14;
-
-    s_size_count = (n > SIZE_OPT_MAX) ? SIZE_OPT_MAX : n;
-    for (int i = 0; i < s_size_count; i++) {
-        int idx = (s_size_count == 1) ? 0 : (i * (n - 1)) / (s_size_count - 1); /* spread evenly */
-        s_size_px[i] = cand[idx];
-    }
-    /* Make sure the size in use is one of the choices: swap it in for the nearest one */
-    const lv_font_t *cur_font = scanner_config_get_font(current_px);
-    uint8_t cur = 0;
-    for (int i = 0; i < n; i++) if (scanner_config_get_font(cand[i]) == cur_font) cur = cand[i];
-    bool present = false;
-    for (int i = 0; i < s_size_count; i++) present |= (s_size_px[i] == cur);
-    if (cur && !present) {
-        int best = 0;
-        for (int i = 1; i < s_size_count; i++) {
-            if (abs(s_size_px[i] - cur) < abs(s_size_px[best] - cur)) best = i;
-        }
-        s_size_px[best] = cur;
-    }
-
-    s_size_rows = (s_size_count > 5) ? 2 : 1;
-    int first_row = (s_size_count + 1) / 2;
-    int m = 0;
-    for (int i = 0; i < s_size_count; i++) {
-        if (s_size_rows == 2 && i == first_row) s_size_map[m++] = "\n";
-        snprintf(s_size_txt[i], sizeof(s_size_txt[i]), "%u", (unsigned)s_size_px[i]);
-        s_size_map[m++] = s_size_txt[i];
-    }
-    s_size_map[m] = "";
-}
-
-static int size_index_for_px(uint8_t px) {
+static int size_index_for_dp(uint8_t dp) {
     int best = 0;
-    for (int i = 0; i < s_size_count; i++) {
-        if (s_size_px[i] <= px) best = i;
+    for (int i = 0; i < SIZE_OPT_COUNT; i++) {
+        if (SIZE_DP[i] <= dp) best = i;
     }
     return best;
+}
+
+const lv_font_t *scanner_config_fit_font(const char *text, int32_t want_px, int32_t max_w, int32_t max_h) {
+    if (FONT_COUNT == 0) return LV_FONT_DEFAULT;
+    if (!text) text = "";
+    const lv_font_t *fallback = FONTS[0].font;
+    for (int i = FONT_COUNT - 1; i >= 0; i--) { /* biggest first */
+        if (FONTS[i].px > want_px) continue;
+        lv_point_t sz;
+        lv_text_get_size(&sz, text, FONTS[i].font, 0, 0, max_w, LV_TEXT_FLAG_NONE);
+        if (sz.x <= max_w && sz.y <= max_h) return FONTS[i].font;
+    }
+    return fallback;
 }
 
 /* =========================================================================
@@ -875,7 +848,13 @@ static void confirm_show(const char *title, const char *text, const char *ok_txt
 static void refresh_display_widgets(void) {
     if (!s_ctx) return;
     const scanner_ui_style_t *st = &s_ctx->ui_style;
-    const lv_font_t *kf = scanner_config_get_font(st->text_size_px);
+    if (s_preview_card) lv_obj_update_layout(s_preview_card); /* need real sizes to measure */
+    /* Same font the kiosk would use, shrunk if needed to fit the small preview box */
+    float ks = scanner_config_screen_scale(s_ctx);
+    int32_t want_px = st->text_size_px ? (int32_t)(st->text_size_px * ks) : 255; /* 0 = Auto */
+    const lv_font_t *kf = scanner_config_fit_font("4006381333931", want_px,
+                                                  s_preview_code ? lv_obj_get_content_width(s_preview_card) - SC(16) : 10000,
+                                                  SC(52));
 
     if (s_preview_bg) lv_obj_set_style_bg_color(s_preview_bg, lv_color_hex(st->bg_color_hex), 0);
     if (s_preview_card) {
@@ -883,8 +862,8 @@ static void refresh_display_widgets(void) {
         lv_obj_set_style_border_color(s_preview_card, lv_color_hex(st->accent_color_hex), 0);
     }
     if (s_preview_hint) {
-        lv_obj_set_style_text_color(s_preview_hint, lv_color_hex(st->text_color_hex), 0);
-        lv_obj_set_style_text_font(s_preview_hint, kf, 0);
+        lv_obj_set_style_text_color(s_preview_hint, lv_color_hex(st->accent_color_hex), 0);
+        lv_obj_set_style_text_font(s_preview_hint, s_font_small, 0);
     }
     if (s_preview_code) {
         lv_obj_set_style_text_color(s_preview_code, lv_color_hex(st->text_color_hex), 0);
@@ -1292,7 +1271,7 @@ static void apply_display_defaults(void) {
     s_ctx->ui_style.surface_color_hex = t->surface;
     s_ctx->ui_style.accent_color_hex = t->accent;
     s_ctx->ui_style.text_color_hex = t->text;
-    s_ctx->ui_style.text_size_px = 14;
+    s_ctx->ui_style.text_size_px = 0; /* Auto */
     s_ctx->result_hold_ms = 4000;
     notify_style_changed();
     build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0);
@@ -1326,8 +1305,8 @@ static void theme_cb(lv_event_t *e) {
 
 static void text_size_cb(lv_event_t *e) {
     uint32_t id = lv_buttonmatrix_get_selected_button(lv_event_get_target_obj(e));
-    if ((int)id >= s_size_count) return;
-    s_ctx->ui_style.text_size_px = s_size_px[id];
+    if (id >= SIZE_OPT_COUNT) return;
+    s_ctx->ui_style.text_size_px = SIZE_DP[id];
     refresh_display_widgets();
     notify_style_changed();
 }
@@ -1405,7 +1384,8 @@ static void build_display_page(lv_obj_t *page) {
     lv_obj_set_flex_align(s_preview_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(s_preview_card, SC(4), 0);
     s_preview_hint = lv_label_create(s_preview_card);
-    lv_label_set_text(s_preview_hint, "Scanned Code");
+    lv_label_set_text(s_preview_hint, "SCANNED CODE");
+    lv_obj_set_style_text_letter_space(s_preview_hint, 1, 0);
     s_preview_code = lv_label_create(s_preview_card);
     lv_label_set_text(s_preview_code, "4006381333931");
 
@@ -1464,9 +1444,9 @@ static void build_display_page(lv_obj_t *page) {
 
     /* Text size and how long a result stays on screen */
     card = make_section(page, "TEXT & TIMING");
-    lv_obj_t *row = make_row(card, "Text size", "Size of the scanned code, in pixels", false, NULL);
+    lv_obj_t *row = make_row(card, "Text size", "Size of the scanned code. Auto makes it as big as the screen allows.", false, NULL);
     LV_UNUSED(row);
-    seg_create(card, s_size_map, s_size_rows, (uint32_t)size_index_for_px(s_ctx->ui_style.text_size_px), text_size_cb);
+    seg_create(card, SIZE_MAP, 2, (uint32_t)size_index_for_dp(s_ctx->ui_style.text_size_px), text_size_cb);
 
     row = make_row(card, "Show result for", "How long a scanned code stays on screen", false, NULL);
     uint32_t hold_idx = 1;
@@ -1543,38 +1523,60 @@ static void back_cb(lv_event_t *e) {
     }
 }
 
-static void style_tab_buttons(lv_obj_t *tv, int32_t bar_h) {
-    lv_obj_t *bar = lv_tabview_get_tab_bar(tv);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(C_PANEL), 0);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(bar, SC(8), 0);
-    lv_obj_set_style_pad_row(bar, SC(8), 0);
-    lv_obj_set_style_border_width(bar, 0, 0);
-    obj_set_scrollable(bar, false); /* tabs always fit; stops rounding from scrolling them */
+/* Own navigation rail instead of the tabview's built-in tab bar: same look on
+ * every LVGL 9.x version (9.2's tab bar stretches the active button). */
+#define TAB_COUNT 4
+static const char *const TAB_NAMES[TAB_COUNT] = {
+    LV_SYMBOL_EYE_OPEN "\nScan", LV_SYMBOL_VOLUME_MAX "\nSound",
+    LV_SYMBOL_IMAGE "\nDisplay", LV_SYMBOL_SETTINGS "\nSystem"
+};
+static lv_obj_t *s_rail_btn[TAB_COUNT];
 
-    uint32_t n = lv_obj_get_child_count(bar);
-    int32_t btn_h = SC(72);
-    if (n > 0) btn_h = LV_MIN(btn_h, (bar_h - 2 * SC(8) - ((int32_t)n - 1) * SC(8)) / (int32_t)n);
-    for (uint32_t i = 0; i < n; i++) {
-        lv_obj_t *btn = lv_obj_get_child(bar, (int32_t)i);
-        lv_obj_set_flex_grow(btn, 0);     /* fixed height instead of stretching on tall screens */
-        lv_obj_set_height(btn, btn_h);
+static void rail_select(uint32_t idx) {
+    for (uint32_t i = 0; i < TAB_COUNT; i++) {
+        if (!s_rail_btn[i]) continue;
+        if (i == idx) lv_obj_add_state(s_rail_btn[i], LV_STATE_CHECKED);
+        else lv_obj_remove_state(s_rail_btn[i], LV_STATE_CHECKED);
+    }
+    if (s_tabview) lv_tabview_set_active(s_tabview, idx, LV_ANIM_OFF);
+}
+
+static void rail_btn_cb(lv_event_t *e) {
+    rail_select((uint32_t)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void build_rail(lv_obj_t *scr, int32_t y, int32_t rail_w, int32_t rail_h) {
+    lv_obj_t *rail = make_plain(scr);
+    lv_obj_set_size(rail, rail_w, rail_h);
+    lv_obj_set_pos(rail, 0, y);
+    lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(rail, lv_color_hex(C_PANEL), 0);
+    lv_obj_set_style_pad_all(rail, SC(8), 0);
+    lv_obj_set_style_pad_row(rail, SC(8), 0);
+    lv_obj_set_flex_flow(rail, LV_FLEX_FLOW_COLUMN);
+
+    /* Fixed-height buttons, smaller only if 4 of them would not fit */
+    int32_t btn_h = LV_MIN(SC(72), (rail_h - 2 * SC(8) - (TAB_COUNT - 1) * SC(8)) / TAB_COUNT);
+    for (uint32_t i = 0; i < TAB_COUNT; i++) {
+        lv_obj_t *btn = lv_button_create(rail);
+        lv_obj_remove_style_all(btn);
+        lv_obj_set_size(btn, lv_pct(100), btn_h);
         lv_obj_set_style_radius(btn, SC(14), 0);
-        lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
         lv_obj_set_style_text_color(btn, lv_color_hex(C_MUTED), 0);
         lv_obj_set_style_text_font(btn, s_font_small, 0);
-        lv_obj_set_style_border_width(btn, 0, 0);
         lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_CHECKED);
         lv_obj_set_style_bg_color(btn, lv_color_hex(C_CARD_HI), LV_STATE_CHECKED);
         lv_obj_set_style_text_color(btn, lv_color_hex(C_ACCENT), LV_STATE_CHECKED);
-        lv_obj_set_style_border_width(btn, 0, LV_STATE_CHECKED);
         lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
         lv_obj_set_style_bg_color(btn, lv_color_hex(C_CARD), LV_STATE_PRESSED);
-        lv_obj_t *lbl = lv_obj_get_child(btn, 0);
-        if (lbl) {
-            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_text_line_space(lbl, SC(4), 0);
-        }
+        lv_obj_add_event_cb(btn, rail_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+        lv_obj_t *lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, TAB_NAMES[i]);
+        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_line_space(lbl, SC(4), 0);
+        lv_obj_center(lbl);
+        s_rail_btn[i] = btn;
     }
 }
 
@@ -1618,6 +1620,7 @@ static void build_header(lv_obj_t *scr, int32_t header_h) {
 
 static void reset_widget_refs(void) {
     s_tabview = NULL;
+    memset(s_rail_btn, 0, sizeof(s_rail_btn));
     s_header_led = s_header_status = NULL;
     s_lbl_mode_desc = s_lbl_interval_desc = NULL;
     s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
@@ -1640,9 +1643,9 @@ static uint32_t isqrt32(uint32_t x) {
 }
 
 /* Pixels per inch of the screen. See the header for the order of sources. */
-static float estimate_dpi(lv_display_t *disp, int32_t w, int32_t h) {
+static float estimate_dpi(const scanner_config_ctx_t *ctx, lv_display_t *disp, int32_t w, int32_t h) {
     float diag_px = (float)isqrt32((uint32_t)(w * w + h * h));
-    if (s_ctx && s_ctx->screen_diag_in > 0.5f) return diag_px / s_ctx->screen_diag_in;
+    if (ctx && ctx->screen_diag_in > 0.5f) return diag_px / ctx->screen_diag_in;
 
     int32_t dpi = disp ? lv_display_get_dpi(disp) : LV_DPI_DEF;
     if (dpi > 0 && dpi != LV_DPI_DEF) return (float)dpi;
@@ -1653,6 +1656,16 @@ static float estimate_dpi(lv_display_t *disp, int32_t w, int32_t h) {
     else if (diag_px <= 1250.0f) inch = 7.0f;  /* 800x480, 1024x600 */
     else inch = 10.1f;                         /* 1280x800, 1920x1080, ... */
     return diag_px / inch;
+}
+
+float scanner_config_screen_scale(const scanner_config_ctx_t *ctx) {
+    lv_display_t *disp = lv_display_get_default();
+    int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+    int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
+    float sc = estimate_dpi(ctx, disp, w, h) / 160.0f;
+    if (sc < 0.75f) sc = 0.75f;
+    if (sc > 4.0f) sc = 4.0f;
+    return sc;
 }
 
 /* Build (or rebuild) the settings screen and show the given tab. */
@@ -1666,7 +1679,7 @@ static void build_screen(int active_tab) {
 
     /* Physical scale: dp -> px, times the user's S/M/L/XL choice */
     uint8_t pct = s_ctx->settings_scale_pct ? s_ctx->settings_scale_pct : 100;
-    s_scale = (estimate_dpi(disp, w, h) / 160.0f) * ((float)pct / 100.0f);
+    s_scale = scanner_config_screen_scale(s_ctx) * ((float)pct / 100.0f);
     if (s_scale < 0.75f) s_scale = 0.75f;
     if (s_scale > 4.0f) s_scale = 4.0f;
 
@@ -1674,7 +1687,6 @@ static void build_screen(int active_tab) {
     s_font_small = scanner_config_get_font((uint8_t)LV_MAX(SC(13), 12));
     s_font_body = scanner_config_get_font((uint8_t)LV_MAX(SC(16), 14));
     s_font_title = scanner_config_get_font((uint8_t)LV_MAX(SC(20), 16));
-    build_size_options(s_ctx->ui_style.text_size_px);
 
     /* Columns: use extra width for more cards side by side, not for wider cards */
     int32_t rail_w = SC(96);
@@ -1692,11 +1704,14 @@ static void build_screen(int active_tab) {
     int32_t header_h = ((float)h / s_scale < 400.0f) ? SC(56) : SC(68); /* slimmer on short screens */
     build_header(s_cfg_scr, header_h);
 
+    build_rail(s_cfg_scr, header_h, rail_w, h - header_h);
+
+    /* The tabview only holds the pages; its own tab bar is hidden */
     s_tabview = lv_tabview_create(s_cfg_scr);
     lv_tabview_set_tab_bar_position(s_tabview, LV_DIR_LEFT);
-    lv_tabview_set_tab_bar_size(s_tabview, rail_w);
-    lv_obj_set_size(s_tabview, w, h - header_h);
-    lv_obj_align(s_tabview, LV_ALIGN_TOP_LEFT, 0, header_h);
+    obj_set_hidden(lv_tabview_get_tab_bar(s_tabview), true);
+    lv_obj_set_size(s_tabview, w - rail_w, h - header_h);
+    lv_obj_set_pos(s_tabview, rail_w, header_h);
     lv_obj_set_style_bg_color(s_tabview, lv_color_hex(C_BG), 0);
     lv_obj_set_style_radius(s_tabview, 0, 0);
     lv_obj_set_style_border_width(s_tabview, 0, 0);
@@ -1705,11 +1720,10 @@ static void build_screen(int active_tab) {
     /* No swiping between tabs, so dragging a slider can't change the tab by accident */
     obj_set_scrollable(lv_tabview_get_content(s_tabview), false);
 
-    lv_obj_t *t_scan = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_EYE_OPEN "\nScan"), 2);
-    lv_obj_t *t_fb   = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_VOLUME_MAX "\nSound"), 2);
-    lv_obj_t *t_disp = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_IMAGE "\nDisplay"), 4);
-    lv_obj_t *t_sys  = make_page(lv_tabview_add_tab(s_tabview, LV_SYMBOL_SETTINGS "\nSystem"), 4);
-    style_tab_buttons(s_tabview, h - header_h);
+    lv_obj_t *t_scan = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[0]), 2);
+    lv_obj_t *t_fb   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 2);
+    lv_obj_t *t_disp = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 4);
+    lv_obj_t *t_sys  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[3]), 4);
 
     build_scan_page(t_scan);
     build_feedback_page(t_fb);
@@ -1718,7 +1732,7 @@ static void build_screen(int active_tab) {
     update_conn_labels();
 
     if (active_tab < 0 || active_tab > 3) active_tab = 0;
-    lv_tabview_set_active(s_tabview, (uint32_t)active_tab, LV_ANIM_OFF);
+    rail_select((uint32_t)active_tab);
 
     if (old) { /* rebuilding in place */
         lv_screen_load(s_cfg_scr);
@@ -1746,7 +1760,7 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
     ctx->ui_style.surface_color_hex = THEMES[0].surface;
     ctx->ui_style.accent_color_hex = THEMES[0].accent;
     ctx->ui_style.text_color_hex = THEMES[0].text;
-    ctx->ui_style.text_size_px = 14;
+    ctx->ui_style.text_size_px = 0; /* Auto: as big as fits */
     ctx->result_hold_ms = 4000;
     ctx->settings_scale_pct = 100;
 
@@ -1862,7 +1876,7 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
         else if (!strcmp(key, "surface_color")) ctx->ui_style.surface_color_hex = hex;
         else if (!strcmp(key, "accent_color")) ctx->ui_style.accent_color_hex = hex;
         else if (!strcmp(key, "text_color")) ctx->ui_style.text_color_hex = hex;
-        else if (!strcmp(key, "text_size_px") && n >= 8 && n <= 48) ctx->ui_style.text_size_px = (uint8_t)n;
+        else if (!strcmp(key, "text_size_px") && (n == 0 || (n >= 8 && n <= 120))) ctx->ui_style.text_size_px = (uint8_t)n;
         else if (!strcmp(key, "result_hold_ms") && n >= 0 && n <= 600000) ctx->result_hold_ms = (uint32_t)n;
         else if (!strcmp(key, "settings_scale_pct") && n >= 50 && n <= 200) ctx->settings_scale_pct = (uint8_t)n;
     }
