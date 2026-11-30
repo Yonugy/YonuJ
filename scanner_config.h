@@ -11,7 +11,8 @@
  *   At least LV_FONT_MONTSERRAT_12 and LV_FONT_MONTSERRAT_14.
  *   Any other Montserrat size you enable (16, 20, 24, 28...) is found
  *   automatically: it is offered as a kiosk text size and used by the settings
- *   screen on large or high-density displays. Recommended: 12 14 16 20 24 28.
+ *   screen on large or high-density displays. Recommended: 12 14 16 20 24 28,
+ *   plus 36 and 48 for 7" and 10" screens, so the scanned code can be shown large.
  *
  * Screen sizes (3.5" to 10"):
  *   Sizes are based on the physical size of the screen, not its resolution, so a
@@ -82,7 +83,9 @@ typedef struct {
     uint32_t surface_color_hex; /* result card background     */
     uint32_t accent_color_hex;  /* card border / highlights   */
     uint32_t text_color_hex;    /* text                       */
-    uint8_t  text_size_px;      /* text size, see scanner_config_get_font() */
+    uint8_t  text_size_px;      /* size of the scanned code in dp (same physical size on every
+                                   screen; 1 dp = 1 px on a 3.5" 480x320). 0 = Auto: as big as the
+                                   card allows. Long codes always shrink to fit. */
 } scanner_ui_style_t;
 
 struct scanner_config_ctx_s;
@@ -130,6 +133,14 @@ void scanner_config_notify_scan(const char *barcode);
 
 /* Largest enabled Montserrat font that is <= px (or the smallest one enabled). */
 const lv_font_t *scanner_config_get_font(uint8_t px);
+
+/* px per dp for this display (physical size, see "Screen sizes" above).
+ * Use it to size your own screens: px = dp * scanner_config_screen_scale(ctx). */
+float scanner_config_screen_scale(const scanner_config_ctx_t *ctx);
+
+/* Largest enabled font, up to want_px, that fits text inside max_w x max_h
+ * (wrapping onto several lines if needed). Good for long barcodes. */
+const lv_font_t *scanner_config_fit_font(const char *text, int32_t want_px, int32_t max_w, int32_t max_h);
 
 /* Kept for older code: applies only the background and text colours to a screen. */
 void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_scr);
