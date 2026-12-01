@@ -20,6 +20,7 @@ static sqlite3_stmt *s_scan = NULL;        /* raw scan log */
 static char s_last_code[128];
 static long long s_last_ms = 0;
 static scan_action_t s_last_action = SCAN_ACTION_CHECK_IN;
+static scan_result_t s_last_result;       /* times of the last counted scan, shown again on a repeat */
 
 /* Used only when the database can't be opened: open visits kept in memory */
 #define MEM_MAX 256
@@ -218,6 +219,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
     /* Same code again within a few seconds: a double read. Only shown on screen,
      * nothing is toggled or saved. */
     if (strcmp(code, s_last_code) == 0 && ms - s_last_ms < SCAN_REPEAT_GUARD_MS) {
+        r = s_last_result;                  /* same times and duration as last time */
         r.action = SCAN_ACTION_REPEAT;
         r.repeat_of = s_last_action;
         if (result) *result = r;
@@ -235,6 +237,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
     snprintf(s_last_code, sizeof(s_last_code), "%s", code);
     s_last_ms = ms;
     s_last_action = r.action;
+    s_last_result = r;
     if (result) *result = r;
     return true;
 }

@@ -198,25 +198,26 @@ static void render_state(void) {
             fmt_clock(r->in_ms, tin, sizeof(tin));
             lv_label_set_text(lbl_code, last_code);
             code_opa = LV_OPA_COVER;
-            const char * unsaved = r->saved ? "" : "  (not saved)";
-            if (r->action == SCAN_ACTION_CHECK_OUT) {
+            /* A repeat (scanned again too soon) shows the same times as the scan
+             * before it, with an "ALREADY ..." heading and a note that it wasn't counted */
+            bool repeat = (r->action == SCAN_ACTION_REPEAT);
+            scan_action_t shown = repeat ? r->repeat_of : r->action;
+            const char * note = repeat ? "  (scanned again, not counted)" : r->saved ? "" : "  (not saved)";
+            if (shown == SCAN_ACTION_CHECK_OUT) {
                 fmt_clock(r->out_ms, tout, sizeof(tout));
                 fmt_duration(r->duration_ms, dur, sizeof(dur));
-                lv_label_set_text(lbl_caption, LV_SYMBOL_UPLOAD "  CHECKED OUT");
+                lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_UPLOAD "  ALREADY CHECKED OUT"
+                                                      : LV_SYMBOL_UPLOAD "  CHECKED OUT");
                 lv_label_set_text_fmt(lbl_detail, "Duration %s", dur);
-                lv_label_set_text_fmt(lbl_hint, "In %s  ->  Out %s%s", tin, tout, unsaved);
+                lv_label_set_text_fmt(lbl_hint, "In %s  ->  Out %s%s", tin, tout, note);
                 lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_OUT), 0);
                 show_detail = true;
                 caption_hex = border_hex = COLOR_OUT;
-            } else if (r->action == SCAN_ACTION_CHECK_IN) {
-                lv_label_set_text(lbl_caption, LV_SYMBOL_DOWNLOAD "  CHECKED IN");
-                lv_label_set_text_fmt(lbl_hint, "In at %s%s", tin, unsaved);
+            } else {
+                lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_DOWNLOAD "  ALREADY CHECKED IN"
+                                                      : LV_SYMBOL_DOWNLOAD "  CHECKED IN");
+                lv_label_set_text_fmt(lbl_hint, "In at %s%s", tin, note);
                 caption_hex = border_hex = COLOR_OK;
-            } else { /* scanned again too soon: not counted */
-                bool was_in = (r->repeat_of == SCAN_ACTION_CHECK_IN);
-                lv_label_set_text(lbl_caption, was_in ? "ALREADY CHECKED IN" : "ALREADY CHECKED OUT");
-                lv_label_set_text(lbl_hint, "Scanned again too soon, not counted. Wait a few seconds to scan it again.");
-                code_opa = LV_OPA_70;
             }
             break;
         }

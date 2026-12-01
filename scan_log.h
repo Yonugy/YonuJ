@@ -59,7 +59,8 @@ typedef enum {
 
 typedef struct {
     scan_action_t action;
-    scan_action_t repeat_of;    /* for SCAN_ACTION_REPEAT: what the previous scan did */
+    scan_action_t repeat_of;    /* for SCAN_ACTION_REPEAT: what the previous scan did;
+                                   the times below are then those of that scan */
     long long     in_ms;        /* check-in time, ms since 1970 */
     long long     out_ms;       /* check-out time, 0 while checked in */
     long long     duration_ms;  /* out - in, 0 while checked in */
