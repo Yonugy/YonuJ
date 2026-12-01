@@ -28,7 +28,10 @@ static lv_obj_t * lbl_status;
 static lv_obj_t * card_code;
 static lv_obj_t * lbl_code;
 static lv_obj_t * lbl_hint;       /* line under the code: instructions or read time */
-static lv_obj_t * lbl_caption;    /* small heading above the code: READY / SCANNED CODE */
+static lv_obj_t * lbl_caption;    /* small heading above the code: READY / CHECKED IN / CHECKED OUT */
+static lv_obj_t * lbl_detail;     /* check-out: how long the item was checked in */
+static scan_result_t last_result; /* what the last scan did (check in / out) */
+static bool detail_visible = false;
 static lv_obj_t * status_led;
 static lv_obj_t * status_chip;
 static lv_obj_t * cfg_btn;
@@ -54,6 +57,7 @@ static lv_timer_t * scan_timeout_timer = NULL;
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
 #define COLOR_ERR  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xDC2626 : 0xF38BA8)
+#define COLOR_OUT  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xB45309 : 0xFAB387) /* check-out */
 
 /* LVGL 9.6 replaced lv_obj_add_flag()/lv_obj_remove_flag() with per-flag setters */
 #if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
@@ -118,7 +122,9 @@ static void fit_code_font(void) {
     if (!lbl_code || !card_code) return;
     lv_obj_update_layout(card_code);
     int32_t max_w = lv_obj_get_content_width(card_code);
-    int32_t max_h = lv_obj_get_content_height(card_code) - K(96); /* leave room for caption + hint */
+    /* leave room for caption + hint (+ the duration line on check-out) */
+    bool detail = detail_visible;
+    int32_t max_h = lv_obj_get_content_height(card_code) - (detail ? K(150) : K(96));
     if (max_h < K(24)) max_h = K(24);
     uint8_t size_dp = scanner_cfg_ctx.ui_style.text_size_px;
     int32_t want = size_dp ? K(size_dp) : 10000;                 /* 0 = Auto: biggest that fits */
@@ -155,6 +161,25 @@ static void fit_code_font(void) {
 }
 
 /* Apply colours and text for the current state */
+/* "14:32:05" from ms since 1970 */
+static void fmt_clock(long long ms, char * out, size_t n) {
+    time_t t = (time_t)(ms / 1000);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    strftime(out, n, "%H:%M:%S", &lt);
+}
+
+/* "45s", "12m 05s", "2h 15m 03s", "3d 4h 12m" */
+static void fmt_duration(long long ms, char * out, size_t n) {
+    long long s = ms / 1000;
+    if (s < 0) s = 0;
+    long long d = s / 86400, h = (s / 3600) % 24, m = (s / 60) % 60, sec = s % 60;
+    if (d > 0) snprintf(out, n, "%lldd %lldh %02lldm", d, h, m);
+    else if (h > 0) snprintf(out, n, "%lldh %02lldm %02llds", h, m, sec);
+    else if (m > 0) snprintf(out, n, "%lldm %02llds", m, sec);
+    else snprintf(out, n, "%llds", sec);
+}
+
 static void card_pulse_exec(void * obj, int32_t v) {
     lv_obj_set_style_border_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
 }
@@ -165,16 +190,34 @@ static void render_state(void) {
     uint32_t border_hex = st->accent_color_hex;
     lv_opa_t code_opa = LV_OPA_50;
 
+    bool show_detail = false;
     switch (kiosk_state) {
         case KIOSK_SCANNED: {
-            lv_label_set_text(lbl_caption, "SCANNED CODE");
+            const scan_result_t * r = &last_result;
+            char tin[16], tout[16], dur[48];
+            fmt_clock(r->in_ms, tin, sizeof(tin));
             lv_label_set_text(lbl_code, last_code);
-            time_t now = time(NULL);
-            char tbuf[16];
-            strftime(tbuf, sizeof(tbuf), "%H:%M:%S", localtime(&now));
-            lv_label_set_text_fmt(lbl_hint, "Read at %s", tbuf);
-            caption_hex = border_hex = COLOR_OK;
             code_opa = LV_OPA_COVER;
+            const char * unsaved = r->saved ? "" : "  (not saved)";
+            if (r->action == SCAN_ACTION_CHECK_OUT) {
+                fmt_clock(r->out_ms, tout, sizeof(tout));
+                fmt_duration(r->duration_ms, dur, sizeof(dur));
+                lv_label_set_text(lbl_caption, LV_SYMBOL_UPLOAD "  CHECKED OUT");
+                lv_label_set_text_fmt(lbl_detail, "Duration %s", dur);
+                lv_label_set_text_fmt(lbl_hint, "In %s  ->  Out %s%s", tin, tout, unsaved);
+                lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_OUT), 0);
+                show_detail = true;
+                caption_hex = border_hex = COLOR_OUT;
+            } else if (r->action == SCAN_ACTION_CHECK_IN) {
+                lv_label_set_text(lbl_caption, LV_SYMBOL_DOWNLOAD "  CHECKED IN");
+                lv_label_set_text_fmt(lbl_hint, "In at %s%s", tin, unsaved);
+                caption_hex = border_hex = COLOR_OK;
+            } else { /* scanned again too soon: not counted */
+                bool was_in = (r->repeat_of == SCAN_ACTION_CHECK_IN);
+                lv_label_set_text(lbl_caption, was_in ? "ALREADY CHECKED IN" : "ALREADY CHECKED OUT");
+                lv_label_set_text(lbl_hint, "Scanned again too soon, not counted. Wait a few seconds to scan it again.");
+                code_opa = LV_OPA_70;
+            }
             break;
         }
         case KIOSK_OFFLINE:
@@ -215,6 +258,8 @@ static void render_state(void) {
     lv_obj_set_style_text_opa(lbl_code, code_opa, 0);
     lv_obj_set_style_text_color(lbl_hint, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_text_opa(lbl_hint, LV_OPA_60, 0);
+    kiosk_set_hidden(lbl_detail, !show_detail);
+    detail_visible = show_detail;
 
     bool online = serial_fd >= 0 && !scanner_silent;
     lv_led_set_color(status_led, lv_color_hex(online ? COLOR_OK : COLOR_ERR));
@@ -315,10 +360,11 @@ static void show_scanned_code(const char * barcode_text) {
     snprintf(last_code, sizeof(last_code), "%s", barcode_text);
     stop_scan_timeout();          /* touch mode: the scanner stops by itself after a read */
     last_scan_missed = false;
+    /* Check the item in or out (saved to SQLite, ~1 ms), then show what happened */
+    scan_log_record(barcode_text, &last_result);
     kiosk_state = KIOSK_SCANNED;
     render_state();
-    lv_refr_now(NULL);            /* draw it now, before saving */
-    scan_log_add(barcode_text);   /* save every scan to the SQLite database */
+    lv_refr_now(NULL);            /* draw it now */
 
     /* Lets you test scanner settings while the settings screen is open */
     scanner_config_notify_scan(barcode_text);
@@ -747,10 +793,10 @@ static void kiosk_build_ui(void) {
     lv_obj_center(cfg_lbl);
 
     lbl_title = lv_label_create(header);
-    lv_label_set_text(lbl_title, narrow ? "YonuKiosk" : "YonuKiosk Barcode Scanner");
+    lv_label_set_text(lbl_title, "YonuKiosk Inventory Tracker");
     lv_label_set_long_mode(lbl_title, LV_LABEL_LONG_DOT);
     lv_obj_set_flex_grow(lbl_title, 1);
-    lv_obj_set_style_text_font(lbl_title, font_dp(20), 0);
+    lv_obj_set_style_text_font(lbl_title, font_dp(narrow ? 16 : 20), 0); /* smaller on narrow screens so it fits */
 
     status_chip = lv_obj_create(header);
     lv_obj_remove_style_all(status_chip);
@@ -814,6 +860,13 @@ static void kiosk_build_ui(void) {
     lv_obj_set_width(lbl_code, lv_pct(100));
     lv_label_set_long_mode(lbl_code, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(lbl_code, LV_TEXT_ALIGN_CENTER, 0);
+
+    lbl_detail = lv_label_create(card_code);
+    lv_obj_set_width(lbl_detail, lv_pct(100));
+    lv_label_set_long_mode(lbl_detail, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(lbl_detail, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(lbl_detail, font_dp(24), 0);
+    kiosk_set_hidden(lbl_detail, true);
 
     lbl_hint = lv_label_create(card_code);
     lv_obj_set_width(lbl_hint, lv_pct(100));
