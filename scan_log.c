@@ -78,6 +78,52 @@ static bool has_column(const char *table, const char *column) {
     return found;
 }
 
+static bool table_exists(const char *table) {
+    sqlite3_stmt *st = NULL;
+    bool found = false;
+    if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+        found = (sqlite3_step(st) == SQLITE_ROW);
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+/* Earlier versions stored each time twice (text + ms) and the first version had
+ * no scans.action. Rebuild such tables with only the ms columns, keeping every
+ * row. Works on any SQLite version (no ALTER TABLE DROP COLUMN needed). */
+static bool upgrade_old_tables(void) {
+    bool ok = true;
+    if (table_exists("scans") && has_column("scans", "scanned_at")) {
+        const char *action = has_column("scans", "action") ? "action" : "NULL";
+        char copy[256];
+        snprintf(copy, sizeof(copy), "INSERT INTO scans_new (id, code, unix_ms, action)"
+                                     " SELECT id, code, unix_ms, %s FROM scans;", action);
+        ok = exec_sql("BEGIN;") &&
+             exec_sql("CREATE TABLE scans_new (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL,"
+                      " unix_ms INTEGER NOT NULL, action TEXT);") &&
+             exec_sql(copy) &&
+             exec_sql("DROP TABLE scans;") &&
+             exec_sql("ALTER TABLE scans_new RENAME TO scans;") &&
+             exec_sql("COMMIT;");
+        if (!ok) exec_sql("ROLLBACK;");
+        else fprintf(stderr, "[scan_log] upgraded table scans (times now only in unix_ms)\n");
+    }
+    if (ok && table_exists("checkins") && has_column("checkins", "check_in")) {
+        ok = exec_sql("BEGIN;") &&
+             exec_sql("CREATE TABLE checkins_new (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL,"
+                      " check_in_ms INTEGER NOT NULL, check_out_ms INTEGER, duration_s INTEGER);") &&
+             exec_sql("INSERT INTO checkins_new (id, code, check_in_ms, check_out_ms, duration_s)"
+                      " SELECT id, code, check_in_ms, check_out_ms, duration_s FROM checkins;") &&
+             exec_sql("DROP TABLE checkins;") &&
+             exec_sql("ALTER TABLE checkins_new RENAME TO checkins;") &&
+             exec_sql("COMMIT;");
+        if (!ok) exec_sql("ROLLBACK;");
+        else fprintf(stderr, "[scan_log] upgraded table checkins (times now only in *_ms)\n");
+    }
+    return ok;
+}
+
 bool scan_log_open(const char *path) {
     if (s_db) return true;
     if (!path) path = SCAN_LOG_FILE;
@@ -97,32 +143,30 @@ bool scan_log_open(const char *path) {
     exec_sql("PRAGMA journal_mode=WAL;");
     exec_sql("PRAGMA synchronous=NORMAL;");
 
-    bool ok = exec_sql("CREATE TABLE IF NOT EXISTS scans ("
+    /* Times are stored only as ms since 1970 (UTC). Databases from earlier
+     * versions also had text copies of the times; those columns are removed. */
+    bool ok = upgrade_old_tables() &&
+              exec_sql("CREATE TABLE IF NOT EXISTS scans ("
                        " id         INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code       TEXT    NOT NULL,"
-                       " scanned_at TEXT    NOT NULL,"
                        " unix_ms    INTEGER NOT NULL,"
                        " action     TEXT);") &&
               exec_sql("CREATE INDEX IF NOT EXISTS scans_by_time ON scans(unix_ms);") &&
               exec_sql("CREATE TABLE IF NOT EXISTS checkins ("
                        " id           INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code         TEXT    NOT NULL,"
-                       " check_in     TEXT    NOT NULL,"
                        " check_in_ms  INTEGER NOT NULL,"
-                       " check_out    TEXT,"
                        " check_out_ms INTEGER,"
                        " duration_s   INTEGER);") &&
               /* fast lookup of the open visit for a code */
               exec_sql("CREATE INDEX IF NOT EXISTS checkins_open ON checkins(code) WHERE check_out_ms IS NULL;");
-    /* Databases from the previous version have no scans.action column */
-    if (ok && !has_column("scans", "action")) ok = exec_sql("ALTER TABLE scans ADD COLUMN action TEXT;");
 
     ok = ok &&
          prepare(&s_find_open, "SELECT id, check_in_ms FROM checkins WHERE code = ? AND check_out_ms IS NULL"
                                " ORDER BY id DESC LIMIT 1;") &&
-         prepare(&s_check_in, "INSERT INTO checkins (code, check_in, check_in_ms) VALUES (?, ?, ?);") &&
-         prepare(&s_check_out, "UPDATE checkins SET check_out = ?, check_out_ms = ?, duration_s = ? WHERE id = ?;") &&
-         prepare(&s_scan, "INSERT INTO scans (code, scanned_at, unix_ms, action) VALUES (?, ?, ?, ?);");
+         prepare(&s_check_in, "INSERT INTO checkins (code, check_in_ms) VALUES (?, ?);") &&
+         prepare(&s_check_out, "UPDATE checkins SET check_out_ms = ?, duration_s = ? WHERE id = ?;") &&
+         prepare(&s_scan, "INSERT INTO scans (code, unix_ms, action) VALUES (?, ?, ?);");
     if (!ok) {
         scan_log_close();
         return false;
@@ -130,15 +174,10 @@ bool scan_log_open(const char *path) {
     return true;
 }
 
-/* Current time as ms since 1970 and as local text "YYYY-MM-DD HH:MM:SS.mmm" */
-static long long now_ms(char *stamp, size_t n) {
+/* Current time as ms since 1970 (UTC) */
+static long long now_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    struct tm lt;
-    localtime_r(&tv.tv_sec, &lt);
-    char when[24];
-    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &lt);
-    snprintf(stamp, n, "%s.%03d", when, (int)(tv.tv_usec / 1000));
     return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
@@ -163,7 +202,7 @@ static void record_in_memory(const char *code, long long ms, scan_result_t *r) {
     r->in_ms = ms;
 }
 
-static bool record_in_db(const char *code, const char *stamp, long long ms, scan_result_t *r) {
+static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
     if (!exec_sql("BEGIN IMMEDIATE;")) return false;
     bool ok = true;
 
@@ -176,18 +215,16 @@ static bool record_in_db(const char *code, const char *stamp, long long ms, scan
         r->in_ms = sqlite3_column_int64(s_find_open, 1);
         r->out_ms = ms;
         sqlite3_reset(s_check_out);
-        sqlite3_bind_text(s_check_out, 1, stamp, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s_check_out, 2, ms);
-        sqlite3_bind_int64(s_check_out, 3, (ms - r->in_ms) / 1000);
-        sqlite3_bind_int64(s_check_out, 4, id);
+        sqlite3_bind_int64(s_check_out, 1, ms);
+        sqlite3_bind_int64(s_check_out, 2, (ms - r->in_ms) / 1000);
+        sqlite3_bind_int64(s_check_out, 3, id);
         ok = sqlite3_step(s_check_out) == SQLITE_DONE;
     } else if (rc == SQLITE_DONE) { /* not checked in: check in */
         r->action = SCAN_ACTION_CHECK_IN;
         r->in_ms = ms;
         sqlite3_reset(s_check_in);
         sqlite3_bind_text(s_check_in, 1, code, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(s_check_in, 2, stamp, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s_check_in, 3, ms);
+        sqlite3_bind_int64(s_check_in, 2, ms);
         ok = sqlite3_step(s_check_in) == SQLITE_DONE;
     } else {
         ok = false;
@@ -196,9 +233,8 @@ static bool record_in_db(const char *code, const char *stamp, long long ms, scan
     if (ok) {
         sqlite3_reset(s_scan);
         sqlite3_bind_text(s_scan, 1, code, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(s_scan, 2, stamp, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s_scan, 3, ms);
-        sqlite3_bind_text(s_scan, 4, action_text(r->action), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s_scan, 2, ms);
+        sqlite3_bind_text(s_scan, 3, action_text(r->action), -1, SQLITE_STATIC);
         ok = sqlite3_step(s_scan) == SQLITE_DONE;
     }
     if (ok) ok = exec_sql("COMMIT;");
@@ -213,8 +249,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
     scan_result_t r;
     memset(&r, 0, sizeof(r));
     if (!code || !code[0]) return false;
-    char stamp[48];
-    long long ms = now_ms(stamp, sizeof(stamp));
+    long long ms = now_ms();
 
     /* Same code again within a few seconds: a double read. Only shown on screen,
      * nothing is toggled or saved. */
@@ -226,7 +261,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
         return true;
     }
 
-    if (s_db && record_in_db(code, stamp, ms, &r)) {
+    if (s_db && record_in_db(code, ms, &r)) {
         r.saved = true;
     } else {
         record_in_memory(code, ms, &r);

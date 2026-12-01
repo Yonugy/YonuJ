@@ -8,26 +8,28 @@
  * of the same code checks it OUT (with the time it was in), the next checks it
  * IN again, and so on.
  *
+ * Times are stored as milliseconds since 1970 (UTC), like JavaScript Date.now().
+ *
  * Table "checkins": one row per visit
  *   id            INTEGER  row number
  *   code          TEXT     the item's code
- *   check_in      TEXT     local time "YYYY-MM-DD HH:MM:SS.mmm"
- *   check_in_ms   INTEGER  same moment, ms since 1970 (UTC)
- *   check_out     TEXT     local time, NULL while the item is still checked in
- *   check_out_ms  INTEGER  NULL while checked in
+ *   check_in_ms   INTEGER  check-in time
+ *   check_out_ms  INTEGER  check-out time, NULL while the item is still checked in
  *   duration_s    INTEGER  seconds between check-in and check-out, NULL while checked in
  *
- * Table "scans": every counted scan, plus what it did
- *   id, code, scanned_at, unix_ms
+ * Table "scans": every counted scan
+ *   id, code
+ *   unix_ms       INTEGER  time of the scan
  *   action        TEXT     'IN' or 'OUT'
  * A code scanned again too soon (SCAN_REPEAT_GUARD_MS) is only shown on screen,
  * not saved.
  *
- * Examples:
+ * Examples (datetime() turns the ms into readable local time):
  *   -- items checked in right now
- *   SELECT code, check_in FROM checkins WHERE check_out_ms IS NULL;
+ *   SELECT code, datetime(check_in_ms / 1000, 'unixepoch', 'localtime') FROM checkins
+ *    WHERE check_out_ms IS NULL;
  *   -- finished visits, newest first
- *   SELECT code, check_in, check_out, duration_s FROM checkins
+ *   SELECT code, check_in_ms, check_out_ms, duration_s FROM checkins
  *    WHERE check_out_ms IS NOT NULL ORDER BY id DESC;
  *
  * Build: sudo apt install libsqlite3-dev, then link with sqlite3.
