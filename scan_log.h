@@ -17,9 +17,11 @@
  *   check_out_ms  INTEGER  NULL while checked in
  *   duration_s    INTEGER  seconds between check-in and check-out, NULL while checked in
  *
- * Table "scans": every scan, as before, plus what it did
+ * Table "scans": every counted scan, plus what it did
  *   id, code, scanned_at, unix_ms
- *   action        TEXT     'IN', 'OUT' or 'REPEAT' (scanned again too soon, not counted)
+ *   action        TEXT     'IN' or 'OUT'
+ * A code scanned again too soon (SCAN_REPEAT_GUARD_MS) is only shown on screen,
+ * not saved.
  *
  * Examples:
  *   -- items checked in right now
@@ -43,7 +45,8 @@ extern "C" {
 #endif
 
 /* The same code scanned again within this time is not counted (the scanner can
- * read a code twice in a row). Override with -DSCAN_REPEAT_GUARD_MS=... */
+ * read a code twice in a row): it is shown on screen but not saved.
+ * Override with -DSCAN_REPEAT_GUARD_MS=... */
 #ifndef SCAN_REPEAT_GUARD_MS
 #define SCAN_REPEAT_GUARD_MS 5000
 #endif
@@ -51,7 +54,7 @@ extern "C" {
 typedef enum {
     SCAN_ACTION_CHECK_IN = 0,
     SCAN_ACTION_CHECK_OUT,
-    SCAN_ACTION_REPEAT          /* scanned again too soon: nothing changed */
+    SCAN_ACTION_REPEAT          /* scanned again too soon: nothing changed or saved */
 } scan_action_t;
 
 typedef struct {

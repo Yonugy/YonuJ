@@ -142,7 +142,7 @@ static long long now_ms(char *stamp, size_t n) {
 }
 
 static const char *action_text(scan_action_t a) {
-    return a == SCAN_ACTION_CHECK_IN ? "IN" : a == SCAN_ACTION_CHECK_OUT ? "OUT" : "REPEAT";
+    return a == SCAN_ACTION_CHECK_IN ? "IN" : "OUT";
 }
 
 /* No database: keep open visits in memory so check-in/out still works */
@@ -215,19 +215,11 @@ bool scan_log_record(const char *code, scan_result_t *result) {
     char stamp[48];
     long long ms = now_ms(stamp, sizeof(stamp));
 
-    /* Same code again within a few seconds: a double read, don't toggle */
+    /* Same code again within a few seconds: a double read. Only shown on screen,
+     * nothing is toggled or saved. */
     if (strcmp(code, s_last_code) == 0 && ms - s_last_ms < SCAN_REPEAT_GUARD_MS) {
         r.action = SCAN_ACTION_REPEAT;
         r.repeat_of = s_last_action;
-        r.saved = (s_db != NULL);
-        if (s_db) {
-            sqlite3_reset(s_scan);
-            sqlite3_bind_text(s_scan, 1, code, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(s_scan, 2, stamp, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int64(s_scan, 3, ms);
-            sqlite3_bind_text(s_scan, 4, "REPEAT", -1, SQLITE_STATIC);
-            sqlite3_step(s_scan);
-        }
         if (result) *result = r;
         return true;
     }
