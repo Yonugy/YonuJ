@@ -12,7 +12,6 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <errno.h>
-#include <xf86drm.h>
 #include "scanner_config.h"
 #include "scan_log.h"
 
@@ -75,7 +74,6 @@ static int serial_fd = -1;
 static char rx_buffer[128];
 static int rx_index = 0;
 static int tty_fd = -1;
-// static int drm_ctrl_fd = -1;
 
 static scanner_config_ctx_t scanner_cfg_ctx;
 static bool touch_mode(void) { return scanner_cfg_ctx.read_mode == SCANNER_MODE_HOST; }
