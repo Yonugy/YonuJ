@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,90 +50,135 @@ static inline void obj_set_flag(lv_obj_t *o, lv_obj_flag_t f, bool en) {
 #endif
 
 /* =========================================================================
- *  Scanner commands
- *  verified = true  -> bytes checked on the real GM69, sent normally.
- *  verified = false -> placeholder, control is greyed out (see
- *                      SCANNER_ALLOW_UNVERIFIED_CMDS). Replace the bytes, set it to
- *                      true, and the control turns on by itself.
- *  Tip: scanner_ssi_build_param() works out the checksum for SSI-style frames.
+ *  Scanner settings
+ *  Every command is a PARAM_SEND frame from the GM69 manual, Appendix 6,
+ *  built by scanner_ssi_build_param(prefix, param, value). Each table entry
+ *  below gives the manual's prefix + parameter byte and the value byte for
+ *  each option, so adding a setting is one entry.
  * ========================================================================= */
+#define FIELD(x) offsetof(scanner_config_ctx_t, x), sizeof(((scanner_config_ctx_t *)0)->x)
+
+/* A setting chosen with a segmented control */
 typedef struct {
-    const uint8_t *data;
-    uint8_t        len;
-    bool           verified;
-} scanner_cmd_t;
+    const char *title;               /* used in the toast, e.g. "Read mode" */
+    uint8_t prefix, param;
+    const uint8_t *values;           /* value byte sent for each option */
+    const char *const *names;        /* option names for the toast */
+    const char *const *map;          /* button labels (may contain "\n") */
+    uint8_t count, rows;
+    size_t field_off, field_size;    /* where the choice is stored in the context */
+    void (*after)(void);             /* refresh dependent widgets, may be NULL */
+    const uint8_t *prefixes;         /* optional per-option prefix (overrides prefix) */
+    const uint8_t *params;           /* optional per-option parameter (overrides param) */
+    bool store_value;                /* store the value byte instead of the option index */
+} seg_setting_t;
 
-#define CMD_DEF(name, is_verified, ...)                                        \
-    static const uint8_t name##_BYTES[] = { __VA_ARGS__ };                    \
-    static const scanner_cmd_t name = { name##_BYTES, (uint8_t)sizeof(name##_BYTES), is_verified }
+/* An on/off setting */
+typedef struct {
+    const char *title;
+    uint8_t prefix, param, on_value, off_value;
+    size_t field_off, field_size;
+    void (*after)(void);
+} switch_setting_t;
 
-/* Read modes (SSI param 0x8A) */
-CMD_DEF(CMD_MODE_TRIGGER,    true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x02, 0xFE, 0x9B);
-CMD_DEF(CMD_MODE_HOLD,       true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x00, 0xFE, 0x9D);
-CMD_DEF(CMD_MODE_CONTINUOUS, true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x04, 0xFE, 0x99);
-CMD_DEF(CMD_MODE_INDUCTION,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8A, 0x09, 0xFE, 0x94);
+static void after_mode(void);
+static void after_interval(void);
+static void after_lighting(void);
+static void after_aimer(void);
+static void after_mute(void);
 
-/* Same-code interval (SSI extended param F2 C9) */
-CMD_DEF(CMD_INTERVAL_OFF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x00, 0xFD, 0x6B);
-CMD_DEF(CMD_INTERVAL_1S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x01, 0xFD, 0x6A);
-CMD_DEF(CMD_INTERVAL_3S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x03, 0xFD, 0x68);
-CMD_DEF(CMD_INTERVAL_5S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x05, 0xFD, 0x66);
-CMD_DEF(CMD_INTERVAL_7S,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x07, 0xFD, 0x64);
-CMD_DEF(CMD_INTERVAL_INF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0xC9, 0x09, 0xFD, 0x62);
-
-/* Beeper volume (SSI param 0x8C: 0 = high, 1 = medium, 2 = low) */
-CMD_DEF(CMD_BEEP_MUTE, false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4); /* TODO */
-CMD_DEF(CMD_BEEP_LOW,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x02, 0xFE, 0x99);
-CMD_DEF(CMD_BEEP_MED,  true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x01, 0xFE, 0x9A);
-CMD_DEF(CMD_BEEP_HIGH, true,  0x07, 0xC6, 0x04, 0x08, 0x00, 0x8C, 0x00, 0xFE, 0x9B);
-
-/* Illumination, aimer (collimation) */
-CMD_DEF(CMD_LIGHTING_ON,     true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x02, 0x01, 0xFE, 0x31);
-CMD_DEF(CMD_LIGHTING_OFF,    true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x02, 0x02, 0xFE, 0x30);
-CMD_DEF(CMD_COLLIMATION_ON,  true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x03, 0x01, 0xFE, 0x30);
-CMD_DEF(CMD_COLLIMATION_OFF, true, 0x08, 0xC6, 0x04, 0x08, 0x00, 0xF2, 0x03, 0x02, 0xFE, 0x2F);
-
-/* TODO placeholders - replace with real commands, then set verified = true */
-CMD_DEF(CMD_PROMPT_ON,       false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x01, 0xD5, 0xA5);
-CMD_DEF(CMD_PROMPT_OFF,      false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4);
-CMD_DEF(CMD_BAUD_9600,       false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x00, 0xD5, 0xA4);
-CMD_DEF(CMD_BAUD_115200,     false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0x01, 0xD5, 0xA5);
-CMD_DEF(CMD_FACTORY_RESET,   false, 0x7E, 0x00, 0x08, 0x01, 0x00, 0xFF, 0xD6, 0xA3);
-
-static const scanner_cmd_t *const MODE_CMDS[SCANNER_MODE_COUNT] = {
-    &CMD_MODE_TRIGGER, &CMD_MODE_HOLD, &CMD_MODE_CONTINUOUS, &CMD_MODE_INDUCTION
-};
-static const scanner_cmd_t *const INTERVAL_CMDS[SCANNER_INTERVAL_COUNT] = {
-    &CMD_INTERVAL_OFF, &CMD_INTERVAL_1S, &CMD_INTERVAL_3S,
-    &CMD_INTERVAL_5S, &CMD_INTERVAL_7S, &CMD_INTERVAL_INF
-};
-static const scanner_cmd_t *const BEEP_CMDS[4] = {
-    &CMD_BEEP_MUTE, &CMD_BEEP_LOW, &CMD_BEEP_MED, &CMD_BEEP_HIGH
-};
-
-static bool cmd_available(const scanner_cmd_t *cmd) {
-    return cmd && (cmd->verified || SCANNER_ALLOW_UNVERIFIED_CMDS);
-}
-
-/* =========================================================================
- *  Text and option tables
- * ========================================================================= */
-static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "" };
-static const char *const MODE_NAMES[] = { "Trigger", "Hold", "Continuous", "Auto-sense" };
+/* --- Scan --- */
+static const char *const MODE_MAP[] = { "Trigger", "Hold", "\n", "Continuous", "Auto-sense", "\n",
+                                        "Touch screen", "" };
+static const char *const MODE_NAMES[] = { "Trigger", "Hold", "Continuous", "Auto-sense", "Touch screen" };
+static const uint8_t MODE_VAL[] = { 0x02, 0x00, 0x04, 0x09, 0x08 }; /* 08 = host mode */
 static const char *const MODE_DESC[] = {
     "Press the trigger once to read one code.",
     "Keeps scanning while the trigger is held down.",
     "Always scanning. Best for hands-free kiosks.",
-    "Wakes up and scans when a code is held in front of it.",
+    "Starts scanning when something is held in front of it.",
+    "Tap the kiosk screen to start scanning, tap again to stop. No button needed.",
 };
+static const seg_setting_t SET_MODE = { "Read mode", 0x00, 0x8A, MODE_VAL, MODE_NAMES, MODE_MAP, 5, 3,
+                                        FIELD(read_mode), after_mode, NULL, NULL, false };
 
-static const char *const INTERVAL_MAP[] = { "Off", "1s", "3s", "5s", "7s", "Once", "" };
-static const uint8_t INTERVAL_SECS[] = { 0, 1, 3, 5, 7, 0 };
+/* Duplicate filter: "0.5s" uses a different parameter (F3 03) than the quick options (F2 C9) */
+static const char *const INTERVAL_MAP[] = { "Off", "0.5s", "1s", "3s", "\n", "5s", "7s", "Once", "" };
+static const char *const INTERVAL_NAMES[] = { "Off", "0.5 s", "1 s", "3 s", "5 s", "7 s", "Once" };
+static const uint8_t INTERVAL_PFX[] = { 0xF2, 0xF3, 0xF2, 0xF2, 0xF2, 0xF2, 0xF2 };
+static const uint8_t INTERVAL_PRM[] = { 0xC9, 0x03, 0xC9, 0xC9, 0xC9, 0xC9, 0xC9 };
+static const uint8_t INTERVAL_VAL[] = { 0x00, 0x05, 0x01, 0x03, 0x05, 0x07, 0x09 };
+static const seg_setting_t SET_INTERVAL = { "Duplicate filter", 0xF2, 0xC9, INTERVAL_VAL, INTERVAL_NAMES,
+                                            INTERVAL_MAP, 7, 2, FIELD(same_code_interval), after_interval,
+                                            INTERVAL_PFX, INTERVAL_PRM, false };
 
-static const char *const BEEP_MAP[] = { "Mute", "Low", "Medium", "High", "" };
+static const char *const TIMEOUT_MAP[] = { "3s", "5s", "10s", "20s", "Never", "" };
+static const char *const TIMEOUT_NAMES[] = { "3 s", "5 s", "10 s", "20 s", "never" };
+static const uint8_t TIMEOUT_VAL[] = { 0x03, 0x05, 0x0A, 0x0C, 0x00 };
+static const seg_setting_t SET_TIMEOUT = { "Give up after", 0xF2, 0xFA, TIMEOUT_VAL, TIMEOUT_NAMES, TIMEOUT_MAP,
+                                           5, 1, FIELD(scan_timeout_idx), NULL, NULL, NULL, false };
 
-static const char *const BAUD_MAP[] = { "9600", "115200", "" };
-static const char *const BAUD_NAMES[] = { "9600", "115200" };
+static const char *const BREAK_MAP[] = { "0s", "0.5s", "1s", "2s", "3s", "" };
+static const char *const BREAK_NAMES[] = { "0 s", "0.5 s", "1 s", "2 s", "3 s" };
+static const uint8_t BREAK_VAL[] = { 0, 5, 10, 20, 30 }; /* 0.1 s units, also the stored value */
+static const seg_setting_t SET_BREAK = { "Pause between reads", 0x00, 0x89, BREAK_VAL, BREAK_NAMES, BREAK_MAP,
+                                         5, 1, FIELD(break_time_ds), NULL, NULL, NULL, true };
+
+/* Stored as the scanner's own value (1 high, 2 medium, 3 low); the manual's
+ * "super high" (0) isn't offered and shows as High */
+static const char *const SENS_MAP[] = { "High", "Medium", "Low", "" };
+static const char *const SENS_NAMES[] = { "high", "medium", "low" };
+static const uint8_t SENS_VAL[] = { 0x01, 0x02, 0x03 };
+static const seg_setting_t SET_SENS = { "Sensitivity", 0xF2, 0x04, SENS_VAL, SENS_NAMES, SENS_MAP, 3, 1,
+                                        FIELD(sensitivity), NULL, NULL, NULL, true };
+
+static const char *const STABLE_MAP[] = { "0.3s", "0.5s", "1s", "" };
+static const char *const STABLE_NAMES[] = { "0.3 s", "0.5 s", "1 s" };
+static const uint8_t STABLE_VAL[] = { 0x03, 0x05, 0x0A };
+static const seg_setting_t SET_STABLE = { "Wait before reading", 0xF3, 0x02, STABLE_VAL, STABLE_NAMES, STABLE_MAP,
+                                          3, 1, FIELD(stable_time_idx), NULL, NULL, NULL, false };
+
+static const switch_setting_t SW_1D  = { "1D barcodes", 0xF2, 0x11, 1, 0, FIELD(codes_1d), NULL };
+static const switch_setting_t SW_QR  = { "QR Code", 0xF0, 0x25, 1, 0, FIELD(codes_qr), NULL };
+static const switch_setting_t SW_DM  = { "Data Matrix", 0xF0, 0x24, 1, 0, FIELD(codes_datamatrix), NULL };
+static const switch_setting_t SW_PDF = { "PDF417", 0x00, 0x0F, 1, 0, FIELD(codes_pdf417), NULL };
+
+/* --- Lights: Auto / On / Off, like a camera flash --- */
+static const char *const LIGHT_MAP[] = { "Auto", "On", "Off", "" };
+static const char *const LIGHT_NAMES[] = { "auto", "always on", "off" };
+static const uint8_t LIGHT_VAL[] = { 0x00, 0x01, 0x02 };
+static const seg_setting_t SET_LIGHTING = { "Illumination", 0xF2, 0x02, LIGHT_VAL, LIGHT_NAMES, LIGHT_MAP, 3, 1,
+                                            FIELD(lighting_mode), after_lighting, NULL, NULL, false };
+static const seg_setting_t SET_AIMER = { "Aiming light", 0xF2, 0x03, LIGHT_VAL, LIGHT_NAMES, LIGHT_MAP, 3, 1,
+                                         FIELD(aimer_mode), after_aimer, NULL, NULL, false };
+static const char *const ILLUM_DESC[] = {
+    "Lights the code only while reading. Saves power.",
+    "Always lit. Helps in dark places, uses more power.",
+    "Never lit. Use only with bright, even lighting.",
+};
+static const char *const AIMER_DESC[] = {
+    "Shows the red aiming line only while reading.",
+    "Red aiming line always visible, so people know where to hold the code.",
+    "No aiming line.",
+};
+static const switch_setting_t SW_BLINK = { "Blink aiming light", 0xF2, 0xB8, 0x00, 0x01, FIELD(aimer_blink), NULL };
+static const switch_setting_t SW_LED   = { "Good-read light", 0xF2, 0x0B, 0x01, 0x00, FIELD(good_read_led), NULL };
+
+/* --- Sound --- */
+static const char *const BEEP_MAP[] = { "Low", "Medium", "High", "" };
+static const char *const BEEP_NAMES[] = { "low", "medium", "high" };
+static const uint8_t BEEP_VAL[] = { 0x02, 0x01, 0x00 };
+/* stored as buzzer_level 1..3; the callback maps index <-> level */
+static const switch_setting_t SW_GOODBEEP = { "Beep on good read", 0x00, 0x38, 1, 0, FIELD(good_read_prompt_enabled), NULL };
+static const switch_setting_t SW_STARTUP  = { "Beep at power-on", 0xF2, 0x0D, 1, 0, FIELD(startup_beep), NULL };
+/* Silent mode (manual 6.2.2 "Close all prompts"): 01 = all sounds off, 00 = normal */
+static const switch_setting_t SW_MUTE     = { "Mute all sounds", 0xF2, 0x0C, 1, 0, FIELD(muted), after_mute };
+
+/* --- System --- */
+static const char *const BAUD_MAP[] = { "9600", "19200", "38400", "\n", "57600", "115200", "" };
+static const char *const BAUD_NAMES[] = { "9600", "19200", "38400", "57600", "115200" };
+static const uint8_t BAUD_VAL[] = { 0x06, 0x07, 0x08, 0x09, 0x0A };
+static const switch_setting_t SW_SETUPCODES = { "Setup barcodes", 0x00, 0xEC, 1, 0, FIELD(setup_codes_enabled), NULL };
 
 #define HOLD_OPT_COUNT 4
 static const char *const HOLD_MAP[] = { "2 s", "4 s", "8 s", "Keep", "" };
@@ -162,21 +208,26 @@ static const uint32_t PALETTE[] = {
 #define PALETTE_COUNT ((int)(sizeof(PALETTE) / sizeof(PALETTE[0])))
 
 /* =========================================================================
- *  Settings-screen colours (fixed, not changed by the kiosk theme)
+ *  Settings-screen colours: derived from the kiosk theme (see theme_apply()),
+ *  with a readability check so a bad colour choice can't make the menu unreadable.
  * ========================================================================= */
-#define C_BG        0x11111B
-#define C_PANEL     0x181825
-#define C_CARD      0x1E1E2E
-#define C_CARD_HI   0x313244
-#define C_BORDER    0x45475A
-#define C_TEXT      0xCDD6F4
-#define C_SUBTEXT   0xA6ADC8
-#define C_MUTED     0x6C7086
-#define C_ACCENT    0x89B4FA
-#define C_ON_ACCENT 0x11111B
-#define C_OK        0xA6E3A1
-#define C_WARN      0xF9E2AF
-#define C_ERR       0xF38BA8
+static uint32_t c_bg = 0x11111B, c_panel = 0x181825, c_card = 0x1E1E2E, c_card_hi = 0x313244,
+                c_border = 0x45475A, c_text = 0xCDD6F4, c_subtext = 0xA6ADC8, c_muted = 0x6C7086,
+                c_accent = 0x89B4FA, c_on_accent = 0x11111B, c_ok = 0xA6E3A1, c_warn = 0xF9E2AF,
+                c_err = 0xF38BA8;
+#define C_BG        c_bg
+#define C_PANEL     c_panel
+#define C_CARD      c_card
+#define C_CARD_HI   c_card_hi
+#define C_BORDER    c_border
+#define C_TEXT      c_text
+#define C_SUBTEXT   c_subtext
+#define C_MUTED     c_muted
+#define C_ACCENT    c_accent
+#define C_ON_ACCENT c_on_accent
+#define C_OK        c_ok
+#define C_WARN      c_warn
+#define C_ERR       c_err
 
 /* =========================================================================
  *  Fonts: every enabled Montserrat size is found at compile time
@@ -241,6 +292,11 @@ static const font_entry_t FONTS[] = {
     { 0, NULL } /* end marker */
 };
 #define FONT_COUNT ((int)(sizeof(FONTS) / sizeof(FONTS[0])) - 1)
+
+/* Largest enabled font size, for the "enable bigger fonts" warning */
+static uint8_t largest_font_px(void) {
+    return FONT_COUNT > 0 ? FONTS[FONT_COUNT - 1].px : 14;
+}
 
 const lv_font_t *scanner_config_get_font(uint8_t px) {
     if (FONT_COUNT == 0) return LV_FONT_DEFAULT;
@@ -313,9 +369,9 @@ static float s_scale = 1.0f;
 static int s_cols = 1;          /* card columns per page: 1 on small screens, 2-3 on wide ones */
 static int32_t s_content_w = 0; /* page width available for columns, px */
 
-#define SCALE_OPT_COUNT 4
-static const char *const SCALE_MAP[] = { "S", "M", "L", "XL", "" };
-static const uint8_t SCALE_PCT[SCALE_OPT_COUNT] = { 85, 100, 120, 140 };
+#define SCALE_OPT_COUNT 5
+static const char *const SCALE_MAP[] = { "S", "M", "L", "XL", "XXL", "" };
+static const uint8_t SCALE_PCT[SCALE_OPT_COUNT] = { 85, 100, 120, 140, 170 };
 static const lv_font_t *s_font_small;
 static const lv_font_t *s_font_body;
 static const lv_font_t *s_font_title;
@@ -323,6 +379,7 @@ static const lv_font_t *s_font_title;
 /* Widgets that need refreshing after a change */
 static lv_obj_t *s_header_led;
 static lv_obj_t *s_header_status;
+static lv_obj_t *s_header_spin;
 static lv_obj_t *s_lbl_mode_desc;
 static lv_obj_t *s_lbl_interval_desc;
 static lv_obj_t *s_seg_mode;
@@ -334,6 +391,7 @@ static lv_obj_t *s_preview_bg;
 static lv_obj_t *s_preview_card;
 static lv_obj_t *s_preview_hint;
 static lv_obj_t *s_preview_code;
+static lv_obj_t *s_disp_scroller; /* scrolling part of the Display tab, under the pinned preview */
 static lv_obj_t *s_swatch[COLOR_TARGET_COUNT];
 static lv_obj_t *s_swatch_lbl[COLOR_TARGET_COUNT];
 static lv_obj_t *s_theme_chip[THEME_COUNT];
@@ -356,6 +414,7 @@ static uint32_t s_picker_hex;
 
 static void build_screen(int active_tab);
 static void reset_widget_refs(void);
+static float raw_screen_scale(const scanner_config_ctx_t *ctx);
 
 /* =========================================================================
  *  Small helpers
@@ -469,7 +528,7 @@ static void toast_show(toast_kind_t kind, const char *fmt, ...) {
         s_toast = NULL;
     }
 
-    static const uint32_t colors[] = { C_OK, C_ACCENT, C_WARN, C_ERR };
+    const uint32_t colors[] = { C_OK, C_ACCENT, C_WARN, C_ERR }; /* theme-dependent */
     static const char *const icons[] = { LV_SYMBOL_OK, LV_SYMBOL_BELL, LV_SYMBOL_WARNING, LV_SYMBOL_CLOSE };
 
     s_toast = lv_obj_create(lv_layer_top());
@@ -526,10 +585,24 @@ static void apply_host_baud_rate(int fd, scanner_baud_rate_t baud) {
     if (fd < 0) return;
     struct termios tty;
     if (tcgetattr(fd, &tty) != 0) return;
-    speed_t speed = (baud == SCANNER_BAUD_115200) ? B115200 : B9600;
+    static const speed_t SPEEDS[SCANNER_BAUD_COUNT] = { B9600, B19200, B38400, B57600, B115200 };
+    speed_t speed = (baud < SCANNER_BAUD_COUNT) ? SPEEDS[baud] : B9600;
     cfsetispeed(&tty, speed);
     cfsetospeed(&tty, speed);
     tcsetattr(fd, TCSANOW, &tty);
+}
+
+/* The scanner only sends binary replies (ACK/NAK, values) right after we send it
+ * something. Only then may the serial filter hold bytes back while a reply is
+ * incomplete; the rest of the time barcode bytes pass straight through. */
+static uint32_t s_expect_tick = 0;
+static bool s_expect_any = false;
+static void expect_reply(void) {
+    s_expect_tick = lv_tick_get();
+    s_expect_any = true;
+}
+static bool expecting_reply(void) {
+    return s_expect_any && lv_tick_elaps(s_expect_tick) < 1500;
 }
 
 bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc) {
@@ -537,6 +610,7 @@ bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t 
         if (s_cfg_scr) toast_show(TOAST_ERR, "Scanner not connected");
         return false;
     }
+    expect_reply();
     ssize_t written = write(ctx->serial_fd, cmd, len);
     tcdrain(ctx->serial_fd);
     usleep(30000);
@@ -548,25 +622,25 @@ bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t 
 }
 
 /* Send a command and show the result as a toast. Returns true if the scanner got it. */
-static bool send_cmd(const scanner_cmd_t *cmd, const char *fmt, ...) {
+/* Send one PARAM_SEND command and show the result as a toast.
+ * Returns true if the scanner got it. */
+static bool send_param(uint8_t prefix, uint8_t param, uint8_t value, const char *fmt, ...) {
     char desc[64];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(desc, sizeof(desc), fmt, ap);
     va_end(ap);
 
-    if (!cmd_available(cmd)) {
-        toast_show(TOAST_WARN, "%s: command not set up", desc);
-        return false;
-    }
-    if (!scanner_send_raw_cmd(s_ctx, cmd->data, cmd->len, desc)) return false;
+    uint8_t frame[12];
+    size_t n = scanner_ssi_build_param(prefix, param, value, frame, sizeof(frame));
+    if (!scanner_send_raw_cmd(s_ctx, frame, n, desc)) return false;
     s_dirty = true;
     toast_show(TOAST_OK, "%s", desc);
     return true;
 }
 
-size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended, uint8_t *out, size_t out_size) {
-    size_t n = extended ? 10 : 9;
+size_t scanner_ssi_build_param(uint8_t prefix, uint8_t param, uint8_t value, uint8_t *out, size_t out_size) {
+    size_t n = prefix ? 10 : 9;
     if (!out || out_size < n) return 0;
     size_t i = 0;
     out[i++] = (uint8_t)(n - 2); /* length byte: everything except the 2-byte checksum */
@@ -574,7 +648,7 @@ size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended, uint
     out[i++] = 0x04;             /* message source: host */
     out[i++] = 0x08;             /* status: permanent change */
     out[i++] = 0x00;             /* beep code: none */
-    if (extended) out[i++] = 0xF2;
+    if (prefix) out[i++] = prefix; /* extended parameter page: F0..F3 */
     out[i++] = param;
     out[i++] = value;
     uint16_t sum = 0;
@@ -585,11 +659,331 @@ size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended, uint
     return i;
 }
 
+
+/* =========================================================================
+ *  Reading the scanner's current settings (SSI PARAM_REQUEST / reply)
+ * ========================================================================= */
+static const seg_setting_t *const ALL_SEGS[] = {
+    &SET_MODE, &SET_INTERVAL, &SET_TIMEOUT, &SET_BREAK, &SET_SENS, &SET_STABLE, &SET_LIGHTING, &SET_AIMER
+};
+static const switch_setting_t *const ALL_SWITCHES[] = {
+    &SW_1D, &SW_QR, &SW_DM, &SW_PDF, &SW_BLINK, &SW_LED, &SW_GOODBEEP, &SW_STARTUP, &SW_MUTE, &SW_SETUPCODES
+};
+#define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* Parameters to ask for, as [prefix] param. F3 03 comes before F2 C9 so the quick
+ * duplicate-filter value wins when the scanner reports both. */
+static const uint8_t SYNC_REQ_1[] = { 0x8A, 0xF3, 0x03, 0xF2, 0xC9, 0xF2, 0xFA, 0x89, 0xF2, 0x04,
+                                      0xF3, 0x02, 0xF2, 0x11, 0xF0, 0x25, 0xF0, 0x24, 0x0F };
+static const uint8_t SYNC_REQ_2[] = { 0xF2, 0x02, 0xF2, 0x03, 0xF2, 0xB8, 0xF2, 0x0B, 0x8C, 0x38,
+                                      0xF2, 0x0D, 0xF2, 0x0C, 0x9C, 0xEC };
+
+typedef enum { SYNC_IDLE, SYNC_WAITING, SYNC_DONE, SYNC_FAILED } sync_state_t;
+static sync_state_t s_sync = SYNC_IDLE;
+static lv_timer_t *s_sync_timeout = NULL;
+static lv_timer_t *s_sync_refresh = NULL;
+static int s_sync_values = 0;            /* values received in this round */
+static uint32_t s_last_rx_tick = 0;       /* when the scanner last sent anything */
+static bool s_ever_replied = false;       /* has it ever answered a request (ACK or values)? */
+static bool s_probe_pending = false;      /* "are you there?" request sent, waiting */
+static uint32_t s_probe_tick = 0;
+static bool s_quiet_log = false;          /* don't print probe traffic */
+static scanner_link_t s_link = SCANNER_LINK_OK;
+static uint8_t s_rx_acc[96];              /* bytes held back between filter calls */
+static size_t s_rx_acc_len = 0;
+static uint32_t s_rx_acc_tick = 0;
+
+static void update_conn_labels(void);
+static void field_set(size_t off, size_t size, int v);
+
+static void log_bytes(const char *what, const uint8_t *b, size_t n) {
+#if SCANNER_CONFIG_LOG_SYNC
+    if (s_quiet_log) return;
+    fprintf(stderr, "[scanner] %s:", what);
+    for (size_t i = 0; i < n; i++) fprintf(stderr, " %02X", b[i]);
+    fprintf(stderr, "\n");
+#else
+    LV_UNUSED(what); LV_UNUSED(b); LV_UNUSED(n);
+#endif
+}
+
+static bool ssi_checksum_ok(const uint8_t *f, size_t n) {
+    uint16_t sum = 0;
+    for (size_t i = 0; i < n - 2; i++) sum = (uint16_t)(sum + f[i]);
+    uint16_t chk = (uint16_t)(0x10000u - sum);
+    return f[n - 2] == (uint8_t)(chk >> 8) && f[n - 1] == (uint8_t)(chk & 0xFF);
+}
+
+/* Store one value reported by the scanner. Returns true if it was understood. */
+static bool sync_apply(scanner_config_ctx_t *ctx, uint8_t prefix, uint8_t param, uint8_t value) {
+    scanner_config_ctx_t *saved = s_ctx;
+    s_ctx = ctx; /* field_set() works on s_ctx */
+    bool used = false;
+    for (int i = 0; i < ARRAY_LEN(ALL_SEGS) && !used; i++) {
+        const seg_setting_t *st = ALL_SEGS[i];
+        for (int o = 0; o < st->count; o++) {
+            uint8_t pf = st->prefixes ? st->prefixes[o] : st->prefix;
+            uint8_t pm = st->params ? st->params[o] : st->param;
+            if (pf != prefix || pm != param) continue;
+            if (st->store_value) { field_set(st->field_off, st->field_size, value); used = true; break; }
+            if (st->values[o] == value) { field_set(st->field_off, st->field_size, o); used = true; break; }
+        }
+    }
+    for (int i = 0; i < ARRAY_LEN(ALL_SWITCHES) && !used; i++) {
+        const switch_setting_t *sw = ALL_SWITCHES[i];
+        if (sw->prefix != prefix || sw->param != param) continue;
+        if (value == sw->on_value) { field_set(sw->field_off, sw->field_size, 1); used = true; }
+        else if (value == sw->off_value) { field_set(sw->field_off, sw->field_size, 0); used = true; }
+    }
+    if (!used && prefix == 0 && param == 0x8C && value <= 2) { ctx->buzzer_level = (uint8_t)(3 - value); used = true; }
+    if (!used && prefix == 0 && param == 0x9C) {
+        for (int b = 0; b < SCANNER_BAUD_COUNT; b++) {
+            if (BAUD_VAL[b] == value) { ctx->baud_rate = (scanner_baud_rate_t)b; used = true; }
+        }
+    }
+    s_ctx = saved;
+    return used;
+}
+
+static void sync_refresh_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    s_sync_refresh = NULL;
+    if (!s_cfg_scr) return;
+    if (s_picker || s_confirm) { /* don't redraw under an open dialog: try again shortly */
+        s_sync_refresh = lv_timer_create(sync_refresh_cb, 500, NULL);
+        lv_timer_set_repeat_count(s_sync_refresh, 1);
+        return;
+    }
+    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0);
+    toast_show(TOAST_OK, "Showing the scanner's current settings");
+}
+
+/* One complete, checksum-valid frame from the scanner */
+static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) {
+    uint8_t op = f[1];
+    if (op == 0xC6 || op == 0xD0) s_ever_replied = true; /* it answers: the silence check can be used */
+    if (op == 0xC6 && f[2] == 0x00 && n >= 7) { /* PARAM_SEND from the scanner: current values */
+        log_bytes("reply", f, n);
+        scanner_config_ctx_t before = *ctx;
+        /* After length, opcode, source, status and beep come [prefix] param value ... */
+        size_t k = 5, end = n - 2;
+        while (k < end) {
+            uint8_t prefix = 0;
+            if (f[k] >= 0xF0 && f[k] <= 0xF3) prefix = f[k++];
+            if (k + 2 > end) break; /* need param and value */
+            uint8_t param = f[k++];
+            uint8_t value = f[k++];
+            if (sync_apply(ctx, prefix, param, value)) s_sync_values++;
+        }
+        /* SSI: acknowledge messages from the scanner (CMD_ACK, manual Table 6-1) */
+        static const uint8_t ACK[] = { 0x04, 0xD0, 0x04, 0x00, 0xFF, 0x28 };
+        if (ctx->serial_fd >= 0) { ssize_t w = write(ctx->serial_fd, ACK, sizeof(ACK)); LV_UNUSED(w); }
+
+        bool asked = (s_sync == SYNC_WAITING);
+        if (asked && s_sync_values > 0) {
+            s_sync = SYNC_DONE;
+            if (s_sync_timeout) { lv_timer_delete(s_sync_timeout); s_sync_timeout = NULL; }
+        }
+        /* Redraw once the burst of replies is over, but only if a read was asked
+         * for or a value really changed (not for every "are you there?" answer) */
+        if (asked || memcmp(&before, ctx, sizeof(before)) != 0) {
+            if (s_sync_refresh) lv_timer_reset(s_sync_refresh);
+            else {
+                s_sync_refresh = lv_timer_create(sync_refresh_cb, 200, NULL);
+                lv_timer_set_repeat_count(s_sync_refresh, 1);
+            }
+        }
+        update_conn_labels();
+    } else if (op == 0xD1) {
+        log_bytes("NAK", f, n);
+    }
+    /* 0xD0 (ACK) and others need no action */
+}
+
+static bool is_ssi_opcode(uint8_t op) {
+    return op == 0xC6 || op == 0xC7 || op == 0xD0 || op == 0xD1 || op == 0xA4;
+}
+
+size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t len, size_t cap) {
+    if (!ctx || !buf) return 0;
+    if (len > 0) s_last_rx_tick = lv_tick_get(); /* any byte means the scanner is there */
+    /* Join with bytes held back from last time */
+    uint8_t work[sizeof(s_rx_acc) + 1024];
+    size_t wn = 0;
+    memcpy(work, s_rx_acc, s_rx_acc_len);
+    wn = s_rx_acc_len;
+    size_t take = LV_MIN(len, sizeof(work) - wn);
+    memcpy(work + wn, buf, take);
+    wn += take;
+    bool stale = s_rx_acc_len > 0 && lv_tick_elaps(s_rx_acc_tick) > 150; /* held too long: it's data */
+    bool expecting = expecting_reply();
+    s_rx_acc_len = 0;
+
+    size_t out = 0, i = 0;
+    while (i < wn) {
+        uint8_t b = work[i];
+        bool may_start = (b >= 0x04 && b <= 0x50);
+        if (may_start && !stale) {
+            /* Wait for more bytes only while a reply is expected; otherwise
+             * barcode bytes (like a final CR) are never delayed */
+            if (i + 1 >= wn) { if (expecting) break; goto data; }
+            if (is_ssi_opcode(work[i + 1])) {
+                size_t need = (size_t)b + 2;              /* length byte excludes the checksum */
+                if (wn - i < need) { if (expecting) break; goto data; } /* frame not complete yet */
+                if (ssi_checksum_ok(work + i, need)) {
+                    handle_frame(ctx, work + i, need);
+                    i += need;
+                    continue;
+                }
+            }
+        }
+    data:
+        stale = false;
+        if (out < cap) buf[out++] = b;
+        i++;
+    }
+    if (i < wn) { /* hold the rest back until more bytes arrive */
+        size_t keep = LV_MIN(wn - i, sizeof(s_rx_acc));
+        memcpy(s_rx_acc, work + i, keep);
+        s_rx_acc_len = keep;
+        s_rx_acc_tick = lv_tick_get();
+    }
+    return out;
+}
+
+static void sync_timeout_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    s_sync_timeout = NULL;
+    if (s_sync != SYNC_WAITING) return;
+    s_sync = SYNC_FAILED;
+    if (s_ever_replied) s_link = SCANNER_LINK_NO_RESPONSE; /* it used to answer: it's gone quiet */
+    update_conn_labels();
+    if (s_cfg_scr) toast_show(TOAST_WARN, "Couldn't read the scanner's settings. Showing the last saved values.");
+}
+
+static void send_request(scanner_config_ctx_t *ctx, const uint8_t *params, size_t n) {
+    uint8_t f[48];
+    size_t i = 0;
+    f[i++] = (uint8_t)(4 + n); /* length */
+    f[i++] = 0xC7;             /* PARAM_REQUEST */
+    f[i++] = 0x04;             /* from host */
+    f[i++] = 0x00;
+    memcpy(f + i, params, n);
+    i += n;
+    uint16_t sum = 0;
+    for (size_t k = 0; k < i; k++) sum = (uint16_t)(sum + f[k]);
+    uint16_t chk = (uint16_t)(0x10000u - sum);
+    f[i++] = (uint8_t)(chk >> 8);
+    f[i++] = (uint8_t)(chk & 0xFF);
+    log_bytes("request", f, i);
+    expect_reply();
+    ssize_t w = write(ctx->serial_fd, f, i);
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(30000);
+}
+
+/* "Are you there?": ask for one parameter (read mode). Any reply counts. */
+static void send_probe(scanner_config_ctx_t *ctx) {
+    static const uint8_t WAKE = 0x00, PARAM[] = { 0x8A };
+    ssize_t w = write(ctx->serial_fd, &WAKE, 1); /* the scanner may be asleep between reads */
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(50000);
+    s_quiet_log = true;
+    send_request(ctx, PARAM, sizeof(PARAM));
+    s_quiet_log = false;
+}
+
+scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx) {
+    scanner_link_t prev = s_link;
+    if (!ctx || ctx->serial_fd < 0) {
+        s_link = SCANNER_LINK_DISCONNECTED;
+    } else if (!s_ever_replied || lv_tick_elaps(s_last_rx_tick) < 5000) {
+        s_link = SCANNER_LINK_OK;       /* heard from it recently (or can't check) */
+        s_probe_pending = false;
+    } else if (!s_probe_pending) {
+        send_probe(ctx);                /* quiet for 5 s: ask */
+        s_probe_pending = true;
+        s_probe_tick = lv_tick_get();
+    } else if (lv_tick_elaps(s_probe_tick) > 2000) {
+        s_link = SCANNER_LINK_NO_RESPONSE; /* no answer: keep asking every ~2 s */
+        send_probe(ctx);
+        s_probe_tick = lv_tick_get();
+    }
+    if (s_link != prev) {
+        update_conn_labels();
+        if (s_cfg_scr) {
+            if (s_link == SCANNER_LINK_NO_RESPONSE) toast_show(TOAST_ERR, "Scanner not responding");
+            else if (s_link == SCANNER_LINK_OK && prev == SCANNER_LINK_NO_RESPONSE) toast_show(TOAST_OK, "Scanner responding again");
+        }
+    }
+    return s_link;
+}
+
+static bool send_decode_cmd(scanner_config_ctx_t *ctx, uint8_t opcode) {
+    if (!ctx || ctx->serial_fd < 0) return false;
+    static const uint8_t WAKE = 0x00;  /* the scanner may be asleep (manual, Appendix 6) */
+    ssize_t w = write(ctx->serial_fd, &WAKE, 1);
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(50000);
+    uint8_t f[6] = { 0x04, opcode, 0x04, 0x00, 0, 0 };
+    uint16_t sum = (uint16_t)(f[0] + f[1] + f[2] + f[3]);
+    uint16_t chk = (uint16_t)(0x10000u - sum);
+    f[4] = (uint8_t)(chk >> 8);
+    f[5] = (uint8_t)(chk & 0xFF);
+    expect_reply();
+    return write(ctx->serial_fd, f, sizeof(f)) == (ssize_t)sizeof(f);
+}
+
+bool scanner_config_start_decode(scanner_config_ctx_t *ctx) {
+    return send_decode_cmd(ctx, 0xE4); /* START_DECODE: 04 E4 04 00 FF 14 */
+}
+
+bool scanner_config_stop_decode(scanner_config_ctx_t *ctx) {
+    return send_decode_cmd(ctx, 0xE5); /* STOP_DECODE: 04 E5 04 00 FF 13 */
+}
+
+uint32_t scanner_config_scan_timeout_ms(const scanner_config_ctx_t *ctx) {
+    static const uint32_t MS[] = { 3000, 5000, 10000, 20000, 0 };
+    return (ctx && ctx->scan_timeout_idx < 5) ? MS[ctx->scan_timeout_idx] : 3000;
+}
+
+scanner_sync_t scanner_config_sync_state(void) {
+    switch (s_sync) {
+        case SYNC_WAITING: return SCANNER_SYNC_WAITING;
+        case SYNC_DONE:    return SCANNER_SYNC_DONE;
+        case SYNC_FAILED:  return SCANNER_SYNC_FAILED;
+        default:           return SCANNER_SYNC_IDLE;
+    }
+}
+
+bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx) {
+    if (!ctx || ctx->serial_fd < 0) return false;
+    /* Wake the scanner first: it may be asleep between reads (manual, Appendix 6) */
+    static const uint8_t WAKE = 0x00;
+    ssize_t w = write(ctx->serial_fd, &WAKE, 1);
+    LV_UNUSED(w);
+    tcdrain(ctx->serial_fd);
+    usleep(50000);
+    send_request(ctx, SYNC_REQ_1, sizeof(SYNC_REQ_1));
+    send_request(ctx, SYNC_REQ_2, sizeof(SYNC_REQ_2));
+
+    s_sync = SYNC_WAITING;
+    s_sync_values = 0;
+    if (s_sync_timeout) lv_timer_delete(s_sync_timeout);
+    s_sync_timeout = lv_timer_create(sync_timeout_cb, 2000, NULL);
+    lv_timer_set_repeat_count(s_sync_timeout, 1);
+    update_conn_labels();
+    return true;
+}
+
 /* =========================================================================
  *  Segmented control (button matrix that looks like an iOS/Material segmented button)
  * ========================================================================= */
-static lv_obj_t *seg_create(lv_obj_t *parent, const char *const *map, uint32_t rows,
-                            uint32_t selected, lv_event_cb_t cb) {
+static lv_obj_t *seg_create_ud(lv_obj_t *parent, const char *const *map, uint32_t rows,
+                               uint32_t selected, lv_event_cb_t cb, const void *user_data) {
     lv_obj_t *bm = lv_buttonmatrix_create(parent);
     lv_buttonmatrix_set_map(bm, map);
     lv_buttonmatrix_set_button_ctrl_all(bm, LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_NO_REPEAT);
@@ -629,8 +1023,13 @@ static lv_obj_t *seg_create(lv_obj_t *parent, const char *const *map, uint32_t r
     lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_ITEMS | LV_STATE_DISABLED);
     lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DISABLED);
 
-    lv_obj_add_event_cb(bm, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(bm, cb, LV_EVENT_VALUE_CHANGED, (void *)user_data);
     return bm;
+}
+
+static lv_obj_t *seg_create(lv_obj_t *parent, const char *const *map, uint32_t rows,
+                            uint32_t selected, lv_event_cb_t cb) {
+    return seg_create_ud(parent, map, rows, selected, cb, NULL);
 }
 
 static void seg_select(lv_obj_t *bm, uint32_t idx) {
@@ -737,7 +1136,7 @@ static lv_obj_t *make_row(lv_obj_t *card, const char *title, const char *subtitl
     return row;
 }
 
-static lv_obj_t *make_switch(lv_obj_t *row, bool checked, bool enabled, lv_event_cb_t cb) {
+static lv_obj_t *make_switch_ud(lv_obj_t *row, bool checked, bool enabled, lv_event_cb_t cb, const void *user_data) {
     lv_obj_t *sw = lv_switch_create(row);
     lv_obj_set_size(sw, SC(56), SC(32));
     lv_obj_set_ext_click_area(sw, SC(8)); /* 48 dp touch area */
@@ -751,7 +1150,7 @@ static lv_obj_t *make_switch(lv_obj_t *row, bool checked, bool enabled, lv_event
     lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_INDICATOR | LV_STATE_DISABLED);
     lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_KNOB | LV_STATE_DISABLED);
     lv_obj_set_style_opa(sw, LV_OPA_40, LV_STATE_DISABLED);
-    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, (void *)user_data);
     return sw;
 }
 
@@ -799,7 +1198,7 @@ static void confirm_show(const char *title, const char *text, const char *ok_txt
     s_confirm_arg = arg;
 
     s_confirm = lv_msgbox_create(NULL); /* NULL = modal, dims the screen behind */
-    lv_obj_set_width(s_confirm, LV_MIN(SC(420), lv_display_get_horizontal_resolution(NULL) - SC(32)));
+    lv_obj_set_width(s_confirm, LV_MIN(SC(420), lv_display_get_horizontal_resolution(lv_display_get_default()) - SC(32)));
     lv_obj_set_style_bg_color(s_confirm, lv_color_hex(C_CARD), 0);
     lv_obj_set_style_radius(s_confirm, SC(18), 0);
     lv_obj_set_style_pad_all(s_confirm, SC(12), 0);
@@ -849,12 +1248,22 @@ static void refresh_display_widgets(void) {
     if (!s_ctx) return;
     const scanner_ui_style_t *st = &s_ctx->ui_style;
     if (s_preview_card) lv_obj_update_layout(s_preview_card); /* need real sizes to measure */
-    /* Same font the kiosk would use, shrunk if needed to fit the small preview box */
+    /* The preview is a miniature of the kiosk card: the code is scaled by
+     * (preview width / kiosk card width), so each text size keeps its real
+     * proportion and the difference between sizes is visible. */
+    lv_display_t *disp = lv_display_get_default();
+    int32_t W = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+    int32_t H = disp ? lv_display_get_vertical_resolution(disp) : 320;
     float ks = scanner_config_screen_scale(s_ctx);
-    int32_t want_px = st->text_size_px ? (int32_t)(st->text_size_px * ks) : 255; /* 0 = Auto */
-    const lv_font_t *kf = scanner_config_fit_font("4006381333931", want_px,
-                                                  s_preview_code ? lv_obj_get_content_width(s_preview_card) - SC(16) : 10000,
-                                                  SC(52));
+    bool kshort = (float)H / ks < 400.0f;                 /* same rules as the kiosk layout */
+    int32_t kiosk_w = W - 2 * (int32_t)((kshort ? 12 : 20) * ks) - 2 * (int32_t)((kshort ? 16 : 32) * ks);
+    int32_t prev_w = s_preview_card ? lv_obj_get_content_width(s_preview_card) - SC(12) : 100;
+    int32_t prev_h = s_preview_card ? lv_obj_get_content_height(s_preview_card)
+                                      - lv_font_get_line_height(s_font_small) - SC(4) : 40;
+    float mini = (kiosk_w > 0) ? (float)prev_w / (float)kiosk_w : 1.0f;
+    if (mini > 1.0f) mini = 1.0f;
+    int32_t want_px = st->text_size_px ? (int32_t)(st->text_size_px * ks * mini) : 255; /* 0 = Auto: fill */
+    const lv_font_t *kf = scanner_config_fit_font("4006381333931", LV_MAX(want_px, 1), prev_w, LV_MAX(prev_h, 10));
 
     if (s_preview_bg) lv_obj_set_style_bg_color(s_preview_bg, lv_color_hex(st->bg_color_hex), 0);
     if (s_preview_card) {
@@ -945,8 +1354,8 @@ static void picker_btn_cb(lv_event_t *e) {
     bool apply = (bool)(intptr_t)lv_event_get_user_data(e);
     if (apply && s_ctx) {
         *color_field(s_picker_target) = s_picker_hex;
-        refresh_display_widgets();
         notify_style_changed();
+        build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* menu follows the colours */
         toast_show(TOAST_OK, "%s colour updated", COLOR_NAMES[s_picker_target]);
     }
     picker_close();
@@ -1031,8 +1440,8 @@ static void picker_open(color_target_t target) {
     lv_obj_set_style_bg_color(s_picker, lv_color_hex(0x000000), 0);
     obj_set_clickable(s_picker, true);
 
-    int32_t scr_w = lv_display_get_horizontal_resolution(NULL);
-    int32_t scr_h = lv_display_get_vertical_resolution(NULL);
+    int32_t scr_w = lv_display_get_horizontal_resolution(lv_display_get_default());
+    int32_t scr_h = lv_display_get_vertical_resolution(lv_display_get_default());
     int32_t margin = SC(12);
     int32_t panel_w = LV_MIN(scr_w - 2 * margin, SC(560));
     int32_t pad = SC(16);
@@ -1137,104 +1546,163 @@ static void swatch_cb(lv_event_t *e) {
 /* =========================================================================
  *  Applying settings
  * ========================================================================= */
-static void mode_cb(lv_event_t *e) {
+/* Read/write a context field of any integer size (bool, uint8_t, enum) */
+static int field_get(size_t off, size_t size) {
+    const uint8_t *p = (const uint8_t *)s_ctx + off;
+    if (size == 1) return *p;
+    if (size == sizeof(int)) { int v; memcpy(&v, p, sizeof(v)); return v; }
+    return 0;
+}
+static void field_set(size_t off, size_t size, int v) {
+    uint8_t *p = (uint8_t *)s_ctx + off;
+    if (size == 1) *p = (uint8_t)v;
+    else if (size == sizeof(int)) memcpy(p, &v, sizeof(v));
+}
+
+/* Option index of a segmented setting's current value */
+static int seg_setting_index(const seg_setting_t *st) {
+    int v = field_get(st->field_off, st->field_size);
+    if (st->store_value) { /* nearest option, e.g. a pause the scanner reports as 0.4 s */
+        int best = 0;
+        for (int i = 1; i < st->count; i++) {
+            if (abs(st->values[i] - v) < abs(st->values[best] - v)) best = i;
+        }
+        return best;
+    }
+    return (v >= 0 && v < st->count) ? v : 0;
+}
+
+static void seg_setting_cb(lv_event_t *e) {
+    const seg_setting_t *st = (const seg_setting_t *)lv_event_get_user_data(e);
     lv_obj_t *bm = lv_event_get_target_obj(e);
     uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-    if (id >= SCANNER_MODE_COUNT || id == (uint32_t)s_ctx->read_mode) return;
+    int cur = seg_setting_index(st);
+    if (id >= st->count || (int)id == cur) return;
 
-    if (send_cmd(MODE_CMDS[id], "Read mode: %s", MODE_NAMES[id])) {
-        s_ctx->read_mode = (scanner_read_mode_t)id;
-        lv_label_set_text(s_lbl_mode_desc, MODE_DESC[id]);
+    uint8_t pfx = st->prefixes ? st->prefixes[id] : st->prefix;
+    uint8_t prm = st->params ? st->params[id] : st->param;
+    if (send_param(pfx, prm, st->values[id], "%s: %s", st->title, st->names[id])) {
+        field_set(st->field_off, st->field_size, st->store_value ? st->values[id] : (int)id);
+        if (st->after) st->after();
     } else {
-        seg_select(bm, (uint32_t)s_ctx->read_mode);
+        seg_select(bm, (uint32_t)cur); /* scanner didn't get it: go back */
     }
 }
 
-static void set_interval_desc(scanner_same_code_interval_t iv) {
+static void switch_setting_cb(lv_event_t *e) {
+    const switch_setting_t *sw = (const switch_setting_t *)lv_event_get_user_data(e);
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    bool on = lv_obj_has_state(obj, LV_STATE_CHECKED);
+    if (send_param(sw->prefix, sw->param, on ? sw->on_value : sw->off_value, "%s %s", sw->title, on ? "on" : "off")) {
+        field_set(sw->field_off, sw->field_size, on);
+        if (sw->after) sw->after();
+    } else {
+        switch_revert(obj, field_get(sw->field_off, sw->field_size) != 0);
+    }
+}
+
+/* Widgets that depend on other settings */
+static lv_obj_t *s_grp_continuous, *s_grp_induction;
+static lv_obj_t *s_lbl_illum_desc, *s_lbl_aimer_desc, *s_sw_blink;
+static lv_obj_t *s_sound_group; /* volume and beep options, greyed out while muted */
+static lv_obj_t *s_lbl_mute_desc;
+
+static void after_mode(void) {
+    if (s_lbl_mode_desc) lv_label_set_text(s_lbl_mode_desc, MODE_DESC[s_ctx->read_mode]);
+    /* Show only the options that matter for this mode */
+    if (s_grp_continuous) obj_set_hidden(s_grp_continuous, s_ctx->read_mode != SCANNER_MODE_CONTINUOUS);
+    if (s_grp_induction) obj_set_hidden(s_grp_induction, s_ctx->read_mode != SCANNER_MODE_INDUCTION);
+}
+
+static void after_interval(void) {
     if (!s_lbl_interval_desc) return;
+    scanner_same_code_interval_t iv = s_ctx->same_code_interval;
     if (iv == SCANNER_INTERVAL_OFF) {
         lv_label_set_text(s_lbl_interval_desc, "Every read is reported, even repeats of the same code.");
     } else if (iv == SCANNER_INTERVAL_INF) {
         lv_label_set_text(s_lbl_interval_desc, "A code is reported once, then ignored until a different code is read.");
     } else {
-        lv_label_set_text_fmt(s_lbl_interval_desc, "The same code is ignored for %u s after it is read.",
-                              (unsigned)INTERVAL_SECS[iv]);
+        lv_label_set_text_fmt(s_lbl_interval_desc, "The same code is ignored for %s after it is read.",
+                              INTERVAL_NAMES[iv]);
     }
 }
 
-static void interval_cb(lv_event_t *e) {
-    lv_obj_t *bm = lv_event_get_target_obj(e);
-    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-    if (id >= SCANNER_INTERVAL_COUNT || id == (uint32_t)s_ctx->same_code_interval) return;
+static void after_lighting(void) {
+    if (s_lbl_illum_desc) lv_label_set_text(s_lbl_illum_desc, ILLUM_DESC[s_ctx->lighting_mode]);
+}
 
-    if (send_cmd(INTERVAL_CMDS[id], "Duplicate filter: %s", INTERVAL_MAP[id])) {
-        s_ctx->same_code_interval = (scanner_same_code_interval_t)id;
-        set_interval_desc(s_ctx->same_code_interval);
-    } else {
-        seg_select(bm, (uint32_t)s_ctx->same_code_interval);
+static void after_aimer(void) {
+    if (s_lbl_aimer_desc) lv_label_set_text(s_lbl_aimer_desc, AIMER_DESC[s_ctx->aimer_mode]);
+    /* Blinking only works while the aimer can be on (GM69 manual, 5.2) */
+    if (s_sw_blink) {
+        if (s_ctx->aimer_mode == SCANNER_LIGHT_OFF) lv_obj_add_state(s_sw_blink, LV_STATE_DISABLED);
+        else lv_obj_remove_state(s_sw_blink, LV_STATE_DISABLED);
+    }
+}
+
+/* Grey out (and lock) every control inside obj, or unlock them */
+static void set_disabled_tree(lv_obj_t *obj, bool disabled) {
+    if (disabled) lv_obj_add_state(obj, LV_STATE_DISABLED);
+    else lv_obj_remove_state(obj, LV_STATE_DISABLED);
+    uint32_t n = lv_obj_get_child_count(obj);
+    for (uint32_t i = 0; i < n; i++) set_disabled_tree(lv_obj_get_child(obj, (int32_t)i), disabled);
+}
+
+static void after_mute(void) {
+    /* Muting doesn't change the other settings: they're only locked, and the
+     * scanner uses them again as soon as it's unmuted */
+    if (s_sound_group) {
+        set_disabled_tree(s_sound_group, s_ctx->muted);
+        lv_obj_set_style_opa(s_sound_group, s_ctx->muted ? LV_OPA_50 : LV_OPA_COVER, 0);
+    }
+    if (s_lbl_mute_desc) {
+        lv_label_set_text(s_lbl_mute_desc, s_ctx->muted
+                          ? "The scanner is silent. Your volume and beep settings are kept for when you unmute."
+                          : "Silences every scanner sound at once, without changing the settings below.");
     }
 }
 
 static void beep_cb(lv_event_t *e) {
     lv_obj_t *bm = lv_event_get_target_obj(e);
     uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-    if (id > 3 || id == s_ctx->buzzer_level) return;
-
-    if (send_cmd(BEEP_CMDS[id], "Beep volume: %s", BEEP_MAP[id])) {
-        s_ctx->buzzer_level = (uint8_t)id;
+    uint32_t cur = (s_ctx->buzzer_level >= 1 && s_ctx->buzzer_level <= 3) ? s_ctx->buzzer_level - 1u : 2u;
+    if (id > 2 || id == cur) return;
+    if (send_param(0x00, 0x8C, BEEP_VAL[id], "Beep volume: %s", BEEP_NAMES[id])) {
+        s_ctx->buzzer_level = (uint8_t)(id + 1);
     } else {
-        seg_select(bm, s_ctx->buzzer_level);
-    }
-}
-
-static void lighting_cb(lv_event_t *e) {
-    lv_obj_t *sw = lv_event_get_target_obj(e);
-    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
-    if (send_cmd(on ? &CMD_LIGHTING_ON : &CMD_LIGHTING_OFF, "Illumination %s", on ? "on" : "off")) {
-        s_ctx->lighting_enabled = on;
-    } else {
-        switch_revert(sw, s_ctx->lighting_enabled);
-    }
-}
-
-static void collimation_cb(lv_event_t *e) {
-    lv_obj_t *sw = lv_event_get_target_obj(e);
-    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
-    if (send_cmd(on ? &CMD_COLLIMATION_ON : &CMD_COLLIMATION_OFF, "Aiming light %s", on ? "on" : "off")) {
-        s_ctx->collimation_enabled = on;
-    } else {
-        switch_revert(sw, s_ctx->collimation_enabled);
-    }
-}
-
-static void prompt_cb(lv_event_t *e) {
-    lv_obj_t *sw = lv_event_get_target_obj(e);
-    bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
-    if (send_cmd(on ? &CMD_PROMPT_ON : &CMD_PROMPT_OFF, "Good-read beep %s", on ? "on" : "off")) {
-        s_ctx->good_read_prompt_enabled = on;
-    } else {
-        switch_revert(sw, s_ctx->good_read_prompt_enabled);
+        seg_select(bm, cur);
     }
 }
 
 static void update_conn_labels(void) {
     bool ok = s_ctx && s_ctx->serial_fd >= 0;
+    bool silent = ok && s_link == SCANNER_LINK_NO_RESPONSE;
+    bool checking = ok && s_sync == SYNC_WAITING;
     if (s_header_led) {
-        lv_led_set_color(s_header_led, lv_color_hex(ok ? C_OK : C_ERR));
+        lv_led_set_color(s_header_led, lv_color_hex(!ok ? C_ERR : silent ? C_WARN : C_OK));
         lv_led_on(s_header_led);
+        obj_set_hidden(s_header_led, checking);
     }
-    if (s_header_status) lv_label_set_text(s_header_status, ok ? "Connected" : "Offline");
+    if (s_header_spin) obj_set_hidden(s_header_spin, !checking);
+    if (s_header_status) {
+        lv_label_set_text(s_header_status, !ok ? "Disconnected" : checking ? "Checking..."
+                                           : silent ? "No response" : "Connected");
+    }
     if (s_lbl_conn_sub) {
-        if (ok) lv_label_set_text_fmt(s_lbl_conn_sub, "Connected at %s baud, 8N1", BAUD_NAMES[s_ctx->baud_rate]);
-        else lv_label_set_text(s_lbl_conn_sub, "Not connected. Check the cable and port.");
+        if (!ok) lv_label_set_text(s_lbl_conn_sub, "Disconnected. Plug the scanner in; it reconnects by itself.");
+        else if (silent) lv_label_set_text(s_lbl_conn_sub, "The port is open but the scanner isn't answering. "
+                                                         "Check its cable and power.");
+        else lv_label_set_text_fmt(s_lbl_conn_sub, "Connected at %s baud, 8N1. %s", BAUD_NAMES[s_ctx->baud_rate],
+                                   s_sync == SYNC_DONE    ? "Settings below were read from the scanner." :
+                                   s_sync == SYNC_FAILED  ? "Couldn't read the scanner's settings; showing saved values." :
+                                   s_sync == SYNC_WAITING ? "Reading settings..." : "");
     }
 }
 
 static void apply_baud(scanner_baud_rate_t baud) {
-    const scanner_cmd_t *cmd = (baud == SCANNER_BAUD_115200) ? &CMD_BAUD_115200 : &CMD_BAUD_9600;
-    if (send_cmd(cmd, "Baud rate: %s", BAUD_NAMES[baud])) {
+    if (send_param(0x00, 0x9C, BAUD_VAL[baud], "Baud rate: %s", BAUD_NAMES[baud])) {
         s_ctx->baud_rate = baud;
-        apply_host_baud_rate(s_ctx->serial_fd, baud);
+        apply_host_baud_rate(s_ctx->serial_fd, baud); /* follow the scanner */
     }
     seg_select(s_seg_baud, (uint32_t)s_ctx->baud_rate);
     update_conn_labels();
@@ -1244,7 +1712,7 @@ static void baud_cb(lv_event_t *e) {
     lv_obj_t *bm = lv_event_get_target_obj(e);
     uint32_t id = lv_buttonmatrix_get_selected_button(bm);
     if (id >= SCANNER_BAUD_COUNT || id == (uint32_t)s_ctx->baud_rate) return;
-    char msg[160];
+    char msg[200];
     snprintf(msg, sizeof(msg),
              "The scanner and this kiosk will both switch to %s baud. "
              "If the scanner can't use this speed, the connection will be lost until you switch back.",
@@ -1252,16 +1720,46 @@ static void baud_cb(lv_event_t *e) {
     confirm_show("Change baud rate?", msg, "Change", false, CONFIRM_BAUD, (int)id);
 }
 
+/* Scanner settings after a factory reset (GM69 manual defaults) */
+static void set_scanner_factory_defaults(scanner_config_ctx_t *ctx) {
+    ctx->read_mode = SCANNER_MODE_CONTINUOUS;
+    ctx->same_code_interval = SCANNER_INTERVAL_0_5S;
+    ctx->scan_timeout_idx = 0;          /* 3 s */
+    ctx->break_time_ds = 5;             /* 0.5 s */
+    ctx->sensitivity = 1;               /* high */
+    ctx->stable_time_idx = 1;           /* 0.5 s */
+    ctx->codes_1d = ctx->codes_qr = ctx->codes_datamatrix = ctx->codes_pdf417 = true;
+    ctx->lighting_mode = SCANNER_LIGHT_AUTO;
+    ctx->aimer_mode = SCANNER_LIGHT_AUTO;
+    ctx->aimer_blink = true;
+    ctx->good_read_led = true;
+    ctx->buzzer_level = 3;              /* high */
+    ctx->good_read_prompt_enabled = true;
+    ctx->startup_beep = true;
+    ctx->muted = false;
+    ctx->baud_rate = SCANNER_BAUD_9600;
+    ctx->setup_codes_enabled = true;
+}
+
+/* After a reset, make sure each code still ends with CR LF: the kiosk needs it
+ * to know where a code ends. Sent a moment later, once the scanner has restarted. */
+static void restore_terminator_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    uint8_t frame[12];
+    size_t n = scanner_ssi_build_param(0xF2, 0x05, 0x01, frame, sizeof(frame)); /* terminator: CR LF */
+    if (s_ctx && s_ctx->serial_fd >= 0) {
+        ssize_t w = write(s_ctx->serial_fd, frame, n);
+        LV_UNUSED(w);
+        tcdrain(s_ctx->serial_fd);
+    }
+}
+
 static void apply_factory_reset(void) {
-    if (!send_cmd(&CMD_FACTORY_RESET, "Scanner reset to factory settings")) return;
-    s_ctx->read_mode = SCANNER_MODE_TRIGGER;
-    s_ctx->same_code_interval = SCANNER_INTERVAL_OFF;
-    s_ctx->buzzer_level = 2;
-    s_ctx->lighting_enabled = true;
-    s_ctx->collimation_enabled = true;
-    s_ctx->good_read_prompt_enabled = true;
-    s_ctx->baud_rate = SCANNER_BAUD_9600;
+    if (!send_param(0xF2, 0xFF, 0x00, "Scanner reset to factory settings")) return;
+    set_scanner_factory_defaults(s_ctx);
     apply_host_baud_rate(s_ctx->serial_fd, SCANNER_BAUD_9600);
+    lv_timer_t *t = lv_timer_create(restore_terminator_cb, 1500, NULL);
+    lv_timer_set_repeat_count(t, 1);
     build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* show the new values */
 }
 
@@ -1278,10 +1776,17 @@ static void apply_display_defaults(void) {
     toast_show(TOAST_OK, "Display settings restored");
 }
 
+static void read_scanner_btn_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    if (!scanner_config_request_from_scanner(s_ctx)) toast_show(TOAST_ERR, "Scanner not connected");
+    else toast_show(TOAST_INFO, "Reading settings from the scanner...");
+}
+
 static void factory_btn_cb(lv_event_t *e) {
     LV_UNUSED(e);
     confirm_show("Factory reset?",
-                 "All scanner settings go back to factory values. Display settings are not changed.",
+                 "All scanner settings go back to factory values (continuous mode, 9600 baud). "
+                 "Display settings are not changed.",
                  "Reset", true, CONFIRM_FACTORY_RESET, 0);
 }
 
@@ -1298,8 +1803,8 @@ static void theme_cb(lv_event_t *e) {
     s_ctx->ui_style.surface_color_hex = t->surface;
     s_ctx->ui_style.accent_color_hex = t->accent;
     s_ctx->ui_style.text_color_hex = t->text;
-    refresh_display_widgets();
     notify_style_changed();
+    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* menu follows the theme */
     toast_show(TOAST_OK, "Theme: %s", t->name);
 }
 
@@ -1325,55 +1830,146 @@ static void scale_cb(lv_event_t *e) {
     if (id >= SCALE_OPT_COUNT || SCALE_PCT[id] == s_ctx->settings_scale_pct) return;
     s_ctx->settings_scale_pct = SCALE_PCT[id];
     s_dirty = true;
+    notify_style_changed();                                                   /* kiosk screen resizes too */
     build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* redraw at the new size */
-    toast_show(TOAST_OK, "Settings size: %s", SCALE_MAP[id]);
+    toast_show(TOAST_OK, "Interface size: %s", SCALE_MAP[id]);
 }
 
 /* =========================================================================
  *  Pages
  * ========================================================================= */
+/* Small helpers for pages built from the settings tables */
+static lv_obj_t *desc_label(lv_obj_t *card, const char *txt) {
+    lv_obj_t *l = make_label(card, txt, s_font_small, C_SUBTEXT);
+    lv_obj_set_width(l, lv_pct(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_pad_left(l, SC(4), 0);
+    return l;
+}
+
+static lv_obj_t *seg_setting(lv_obj_t *parent, const seg_setting_t *st) {
+    return seg_create_ud(parent, st->map, st->rows, (uint32_t)seg_setting_index(st), seg_setting_cb, st);
+}
+
+/* Title row + segmented control underneath */
+static lv_obj_t *seg_setting_row(lv_obj_t *card, const seg_setting_t *st, const char *subtitle) {
+    make_row(card, st->title, subtitle, false, NULL);
+    return seg_setting(card, st);
+}
+
+/* Tapping anywhere on a switch row flips the switch: a much bigger touch target */
+static void switch_row_click_cb(lv_event_t *e) {
+    lv_obj_t *sw = (lv_obj_t *)lv_event_get_user_data(e);
+    if (!sw || lv_obj_has_state(sw, LV_STATE_DISABLED)) return;
+    if (lv_obj_has_state(sw, LV_STATE_CHECKED)) lv_obj_remove_state(sw, LV_STATE_CHECKED);
+    else lv_obj_add_state(sw, LV_STATE_CHECKED);
+    lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, NULL);
+}
+
+static lv_obj_t *switch_setting_row(lv_obj_t *card, const switch_setting_t *sw, const char *subtitle) {
+    lv_obj_t *row = make_row(card, sw->title, subtitle, false, NULL);
+    lv_obj_t *obj = make_switch_ud(row, field_get(sw->field_off, sw->field_size) != 0, true, switch_setting_cb, sw);
+    obj_set_clickable(row, true);
+    lv_obj_add_event_cb(row, switch_row_click_cb, LV_EVENT_CLICKED, obj);
+    return obj;
+}
+
+/* A group of rows that can be shown or hidden together */
+static lv_obj_t *make_group(lv_obj_t *card) {
+    lv_obj_t *g = make_plain(card);
+    lv_obj_set_width(g, lv_pct(100));
+    lv_obj_set_flex_flow(g, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(g, SC(12), 0);
+    return g;
+}
+
 static void build_scan_page(lv_obj_t *page) {
+    /* Read mode, with the options that only matter for some modes shown below it */
     lv_obj_t *card = make_section(page, "READ MODE");
-    s_seg_mode = seg_create(card, MODE_MAP, 2, (uint32_t)s_ctx->read_mode, mode_cb);
-    s_lbl_mode_desc = make_label(card, MODE_DESC[s_ctx->read_mode], s_font_small, C_SUBTEXT);
-    lv_obj_set_width(s_lbl_mode_desc, lv_pct(100));
-    lv_label_set_long_mode(s_lbl_mode_desc, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_pad_left(s_lbl_mode_desc, SC(4), 0);
+    s_seg_mode = seg_setting(card, &SET_MODE);
+    s_lbl_mode_desc = desc_label(card, "");
+
+    s_grp_continuous = make_group(card);
+    seg_setting_row(s_grp_continuous, &SET_BREAK, "Rest time before looking for the next code");
+
+    s_grp_induction = make_group(card);
+    seg_setting_row(s_grp_induction, &SET_SENS, "How easily something in front of the scanner starts a scan");
+    seg_setting_row(s_grp_induction, &SET_STABLE, "How long it must be still before reading");
+
+    seg_setting_row(card, &SET_TIMEOUT, "How long to keep trying to read one code");
+    after_mode();
 
     card = make_section(page, "DUPLICATE FILTER");
-    s_seg_interval = seg_create(card, INTERVAL_MAP, 1, (uint32_t)s_ctx->same_code_interval, interval_cb);
-    s_lbl_interval_desc = make_label(card, "", s_font_small, C_SUBTEXT);
-    lv_obj_set_width(s_lbl_interval_desc, lv_pct(100));
-    lv_label_set_long_mode(s_lbl_interval_desc, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_pad_left(s_lbl_interval_desc, SC(4), 0);
-    set_interval_desc(s_ctx->same_code_interval);
+    s_seg_interval = seg_setting(card, &SET_INTERVAL);
+    s_lbl_interval_desc = desc_label(card, "");
+    after_interval();
+
+    card = make_section(page, "BARCODE TYPES");
+    desc_label(card, "Turn off types you don't use. Fewer types means fewer wrong reads.");
+    switch_setting_row(card, &SW_1D, "EAN, UPC, Code 128, Code 39 and others");
+    switch_setting_row(card, &SW_QR, "Phones, tickets, payment codes");
+    switch_setting_row(card, &SW_DM, "Small square codes on parts and labels");
+    switch_setting_row(card, &SW_PDF, "ID cards, boarding passes");
 }
 
-static void build_feedback_page(lv_obj_t *page) {
-    lv_obj_t *card = make_section(page, "BEEP");
-    s_seg_beep = seg_create(card, BEEP_MAP, 1, s_ctx->buzzer_level, beep_cb);
-    for (uint32_t i = 0; i < 4; i++) {
-        if (!cmd_available(BEEP_CMDS[i])) lv_buttonmatrix_set_button_ctrl(s_seg_beep, i, LV_BUTTONMATRIX_CTRL_DISABLED);
-    }
-    bool prompt_ok = cmd_available(&CMD_PROMPT_ON) && cmd_available(&CMD_PROMPT_OFF);
-    lv_obj_t *row = make_row(card, "Good-read beep", "Beep when a code is read", !prompt_ok, NULL);
-    make_switch(row, s_ctx->good_read_prompt_enabled, prompt_ok, prompt_cb);
+static void build_lights_page(lv_obj_t *page) {
+    lv_obj_t *card = make_section(page, "ILLUMINATION");
+    seg_setting(card, &SET_LIGHTING);
+    s_lbl_illum_desc = desc_label(card, "");
+    after_lighting();
 
-    card = make_section(page, "LIGHTS");
-    row = make_row(card, "Illumination", "White light on the code while scanning", false, NULL);
-    make_switch(row, s_ctx->lighting_enabled, true, lighting_cb);
-    row = make_row(card, "Aiming light", "Red line that shows where to point", false, NULL);
-    make_switch(row, s_ctx->collimation_enabled, true, collimation_cb);
+    card = make_section(page, "AIMING LIGHT");
+    seg_setting(card, &SET_AIMER);
+    s_lbl_aimer_desc = desc_label(card, "");
+    s_sw_blink = switch_setting_row(card, &SW_BLINK, "Blinks to catch attention. Not available when off.");
+    after_aimer();
+
+    card = make_section(page, "STATUS LIGHT");
+    switch_setting_row(card, &SW_LED, "Lights up briefly when a code is read");
 }
 
-static void build_display_page(lv_obj_t *page) {
-    /* Live preview of the kiosk screen */
-    lv_obj_t *card = make_section(page, "PREVIEW");
-    s_preview_bg = make_plain(card);
-    lv_obj_set_size(s_preview_bg, lv_pct(100), SC(112));
+static void build_sound_page(lv_obj_t *page) {
+    lv_obj_t *card = make_section(page, "MUTE");
+    switch_setting_row(card, &SW_MUTE, NULL);
+    s_lbl_mute_desc = desc_label(card, "");
+
+    card = make_section(page, "BEEP");
+    s_sound_group = make_group(card);
+    make_row(s_sound_group, "Volume", NULL, false, NULL);
+    uint32_t vol = (s_ctx->buzzer_level >= 1 && s_ctx->buzzer_level <= 3) ? s_ctx->buzzer_level - 1u : 2u;
+    s_seg_beep = seg_create(s_sound_group, BEEP_MAP, 1, vol, beep_cb);
+    switch_setting_row(s_sound_group, &SW_GOODBEEP, "Beep each time a code is read");
+    switch_setting_row(s_sound_group, &SW_STARTUP, "Beep when the scanner switches on");
+    after_mute();
+}
+
+static void build_display_page(lv_obj_t *tab) {
+    /* The tab itself doesn't scroll: the preview stays pinned at the top and the
+     * settings scroll underneath it, so every change can be seen as it's made. */
+    int32_t h = lv_display_get_vertical_resolution(lv_display_get_default());
+    bool short_scr = (float)h / s_scale < 400.0f;
+    lv_obj_set_style_pad_all(tab, 0, 0);
+    lv_obj_set_style_pad_row(tab, 0, 0);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_TRANSP, 0);
+    obj_set_scrollable(tab, false);
+    lv_obj_set_flex_flow(tab, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *pin = make_plain(tab);
+    lv_obj_set_width(pin, lv_pct(100));
+    lv_obj_set_style_pad_hor(pin, PAGE_PAD, 0);
+    lv_obj_set_style_pad_top(pin, short_scr ? SC(8) : SC(14), 0);
+    lv_obj_set_style_pad_bottom(pin, short_scr ? SC(8) : SC(12), 0);
+    lv_obj_set_style_bg_opa(pin, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(pin, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_border_side(pin, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_width(pin, 1, 0);
+    lv_obj_set_style_border_color(pin, lv_color_hex(C_BORDER), 0);
+
+    s_preview_bg = make_plain(pin);
+    lv_obj_set_size(s_preview_bg, lv_pct(100), short_scr ? SC(84) : SC(120));
     lv_obj_set_style_bg_opa(s_preview_bg, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_preview_bg, SC(12), 0);
-    lv_obj_set_style_pad_all(s_preview_bg, SC(12), 0);
+    lv_obj_set_style_pad_all(s_preview_bg, short_scr ? SC(8) : SC(12), 0);
 
     s_preview_card = make_plain(s_preview_bg);
     lv_obj_set_size(s_preview_card, lv_pct(100), lv_pct(100));
@@ -1384,10 +1980,19 @@ static void build_display_page(lv_obj_t *page) {
     lv_obj_set_flex_align(s_preview_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(s_preview_card, SC(4), 0);
     s_preview_hint = lv_label_create(s_preview_card);
-    lv_label_set_text(s_preview_hint, "SCANNED CODE");
+    lv_label_set_text(s_preview_hint, "CHECKED IN");
     lv_obj_set_style_text_letter_space(s_preview_hint, 1, 0);
     s_preview_code = lv_label_create(s_preview_card);
     lv_label_set_text(s_preview_code, "4006381333931");
+
+    /* Settings scroll below the preview */
+    s_disp_scroller = lv_obj_create(tab);
+    lv_obj_remove_style_all(s_disp_scroller);
+    lv_obj_set_width(s_disp_scroller, lv_pct(100));
+    lv_obj_set_flex_grow(s_disp_scroller, 1);
+    obj_set_scrollable(s_disp_scroller, true);
+    lv_obj_t *page = make_page(s_disp_scroller, 3);
+    lv_obj_t *card;
 
     /* Theme presets */
     card = make_section(page, "THEME");
@@ -1396,13 +2001,17 @@ static void build_display_page(lv_obj_t *page) {
     lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_style_pad_row(chips, SC(10), 0);
     lv_obj_set_style_pad_column(chips, SC(10), 0);
+    /* Chip width from the real card width: 3 per row if they fit at 96 dp, else 2 */
+    int cols = LV_MIN(s_cols, 3);
+    int32_t col_w = (cols > 1) ? (s_content_w - (cols - 1) * COL_GAP) / cols : s_content_w;
+    int32_t inner_w = col_w - 2 * SC(16);
+    int per_row = (inner_w >= 3 * SC(96) + 2 * SC(10)) ? 3 : 2;
+    int32_t chip_w = (inner_w - (per_row - 1) * SC(10)) / per_row - 1;
     for (int i = 0; i < THEME_COUNT; i++) {
         const ui_theme_t *t = &THEMES[i];
         lv_obj_t *chip = lv_button_create(chips);
         lv_obj_remove_style_all(chip);
-        lv_obj_set_size(chip, lv_pct(30), SC(52));
-        lv_obj_set_flex_grow(chip, 1); /* rows fill the card evenly */
-        lv_obj_set_style_min_width(chip, SC(96), 0);
+        lv_obj_set_size(chip, chip_w, SC(52));
         lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(chip, lv_color_hex(t->bg), 0);
         lv_obj_set_style_radius(chip, SC(12), 0);
@@ -1460,31 +2069,41 @@ static void build_display_page(lv_obj_t *page) {
 
 static void build_system_page(lv_obj_t *page) {
     lv_obj_t *card = make_section(page, "CONNECTION");
-    lv_obj_t *row = make_row(card, "Scanner port", "", false, &s_lbl_conn_sub);
-    LV_UNUSED(row);
-
-    bool baud_ok = cmd_available(&CMD_BAUD_9600) && cmd_available(&CMD_BAUD_115200);
-    make_row(card, "Baud rate", "Speed of the serial link", !baud_ok, NULL);
-    s_seg_baud = seg_create(card, BAUD_MAP, 1, (uint32_t)s_ctx->baud_rate, baud_cb);
-    if (!baud_ok) lv_obj_add_state(s_seg_baud, LV_STATE_DISABLED);
+    make_row(card, "Scanner port", "", false, &s_lbl_conn_sub);
+    make_row(card, "Baud rate", "Speed of the serial link. 9600 is the factory setting.", false, NULL);
+    s_seg_baud = seg_create(card, BAUD_MAP, 2, (uint32_t)s_ctx->baud_rate, baud_cb);
     update_conn_labels();
 
-    card = make_section(page, "MAINTENANCE");
-    row = make_row(card, "Display defaults", "Default colours, text size and hold time", false, NULL);
-    make_button(row, LV_SYMBOL_REFRESH, C_CARD_HI, C_TEXT, display_defaults_btn_cb, NULL);
+    card = make_section(page, "SCANNER");
+    lv_obj_t *rrow = make_row(card, "Read from scanner", "Ask the scanner for its current settings", false, NULL);
+    make_button(rrow, LV_SYMBOL_DOWNLOAD, C_CARD_HI, C_TEXT, read_scanner_btn_cb, NULL);
+    switch_setting_row(card, &SW_SETUPCODES,
+                       "Lets setup barcodes from the manual change scanner settings. "
+                       "Turn off so customers can't change them.");
+    lv_obj_t *row = make_row(card, "Factory reset", "Put all scanner settings back to factory values", false, NULL);
+    make_button(row, LV_SYMBOL_WARNING, C_ERR, contrast_text(C_ERR), factory_btn_cb, NULL);
 
-    bool reset_ok = cmd_available(&CMD_FACTORY_RESET);
-    row = make_row(card, "Factory reset", "Put all scanner settings back to factory values", !reset_ok, NULL);
-    lv_obj_t *b = make_button(row, LV_SYMBOL_WARNING, C_ERR, C_ON_ACCENT, factory_btn_cb, NULL);
-    if (!reset_ok) lv_obj_add_state(b, LV_STATE_DISABLED);
-
-    card = make_section(page, "SETTINGS SCREEN");
-    make_row(card, "Size", "Make buttons and text in this screen bigger or smaller", false, NULL);
+    card = make_section(page, "INTERFACE");
+    make_row(card, "Size", "Buttons and text on both screens", false, NULL);
     uint32_t scale_idx = 1;
     for (uint32_t i = 0; i < SCALE_OPT_COUNT; i++) {
         if (SCALE_PCT[i] == s_ctx->settings_scale_pct) scale_idx = i;
     }
     seg_create(card, SCALE_MAP, 1, scale_idx, scale_cb);
+    row = make_row(card, "Display defaults", "Default colours, text size and hold time", false, NULL);
+    make_button(row, LV_SYMBOL_REFRESH, C_CARD_HI, C_TEXT, display_defaults_btn_cb, NULL);
+
+    /* Text can't grow past the largest enabled font: say so on big screens */
+    uint8_t need_px = (uint8_t)LV_MIN((int32_t)(raw_screen_scale(s_ctx) * 20.0f + 0.5f), 255);
+    if (need_px > largest_font_px() + 4) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "This screen could use %u px text, but the largest enabled font is "
+                 "%u px, so the UI is kept smaller. Enable bigger Montserrat fonts in lv_conf.h.",
+                 (unsigned)need_px, (unsigned)largest_font_px());
+        lv_obj_t *frow = make_row(card, "Fonts too small", msg, false, NULL);
+        make_badge(lv_obj_get_child(lv_obj_get_child(frow, 0), 0), "CHECK", C_WARN);
+        LV_LOG_WARN("scanner_config: %s", msg);
+    }
 
     card = make_section(page, "ABOUT");
     char about[96];
@@ -1525,9 +2144,9 @@ static void back_cb(lv_event_t *e) {
 
 /* Own navigation rail instead of the tabview's built-in tab bar: same look on
  * every LVGL 9.x version (9.2's tab bar stretches the active button). */
-#define TAB_COUNT 4
+#define TAB_COUNT 5
 static const char *const TAB_NAMES[TAB_COUNT] = {
-    LV_SYMBOL_EYE_OPEN "\nScan", LV_SYMBOL_VOLUME_MAX "\nSound",
+    LV_SYMBOL_EYE_OPEN "\nScan", LV_SYMBOL_CHARGE "\nLights", LV_SYMBOL_VOLUME_MAX "\nSound",
     LV_SYMBOL_IMAGE "\nDisplay", LV_SYMBOL_SETTINGS "\nSystem"
 };
 static lv_obj_t *s_rail_btn[TAB_COUNT];
@@ -1551,12 +2170,18 @@ static void build_rail(lv_obj_t *scr, int32_t y, int32_t rail_w, int32_t rail_h)
     lv_obj_set_pos(rail, 0, y);
     lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(rail, lv_color_hex(C_PANEL), 0);
-    lv_obj_set_style_pad_all(rail, SC(8), 0);
-    lv_obj_set_style_pad_row(rail, SC(8), 0);
+    lv_obj_set_style_pad_all(rail, SC(6), 0);
+    lv_obj_set_style_pad_row(rail, SC(6), 0);
     lv_obj_set_flex_flow(rail, LV_FLEX_FLOW_COLUMN);
 
-    /* Fixed-height buttons, smaller only if 4 of them would not fit */
-    int32_t btn_h = LV_MIN(SC(72), (rail_h - 2 * SC(8) - (TAB_COUNT - 1) * SC(8)) / TAB_COUNT);
+    /* Fixed-height buttons, smaller if 4 would not fit, but never smaller than
+     * their two-line label; then the rail scrolls instead */
+    int32_t line_h = lv_font_get_line_height(s_font_small);
+    int32_t min_h = 2 * line_h + SC(4) + SC(8);
+    int32_t btn_h = LV_MIN(SC(72), (rail_h - 2 * SC(6) - (TAB_COUNT - 1) * SC(6)) / TAB_COUNT);
+    if (btn_h < min_h) btn_h = min_h;
+    obj_set_scrollable(rail, TAB_COUNT * btn_h + (TAB_COUNT + 1) * SC(6) > rail_h);
+    lv_obj_set_scrollbar_mode(rail, LV_SCROLLBAR_MODE_OFF);
     for (uint32_t i = 0; i < TAB_COUNT; i++) {
         lv_obj_t *btn = lv_button_create(rail);
         lv_obj_remove_style_all(btn);
@@ -1578,6 +2203,40 @@ static void build_rail(lv_obj_t *scr, int32_t y, int32_t rail_w, int32_t rail_h)
         lv_obj_center(lbl);
         s_rail_btn[i] = btn;
     }
+}
+
+/* Rotating refresh icon, shown while the connection is being checked */
+static void spin_exec(void *obj, int32_t v) {
+    lv_obj_set_style_transform_rotation((lv_obj_t *)obj, v, 0);
+}
+
+static lv_obj_t *make_spinner(lv_obj_t *parent, const lv_font_t *font, uint32_t color) {
+    int32_t sz = lv_font_get_line_height(font);
+    lv_obj_t *sp = make_label(parent, LV_SYMBOL_REFRESH, font, color);
+    lv_obj_set_size(sp, sz, sz);
+    lv_obj_set_style_text_align(sp, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_transform_pivot_x(sp, sz / 2, 0);
+    lv_obj_set_style_transform_pivot_y(sp, sz / 2, 0);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, sp);
+    lv_anim_set_values(&a, 0, 3600);
+    lv_anim_set_duration(&a, 900);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_exec_cb(&a, spin_exec);
+    lv_anim_start(&a);
+    obj_set_hidden(sp, true);
+    return sp;
+}
+
+static void status_chip_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    if (!s_ctx || s_ctx->serial_fd < 0) {
+        toast_show(TOAST_ERR, "Scanner disconnected. Plug it in; it reconnects by itself.");
+        return;
+    }
+    if (s_sync == SYNC_WAITING) return; /* already checking */
+    scanner_config_request_from_scanner(s_ctx);
 }
 
 static void build_header(lv_obj_t *scr, int32_t header_h) {
@@ -1615,73 +2274,154 @@ static void build_header(lv_obj_t *scr, int32_t header_h) {
     s_header_led = lv_led_create(chip);
     lv_obj_set_size(s_header_led, SC(10), SC(10));
     lv_obj_set_style_shadow_spread(s_header_led, SC(2), 0);
+    s_header_spin = make_spinner(chip, s_font_small, C_ACCENT);
     s_header_status = make_label(chip, "", s_font_small, C_TEXT);
+
+    /* Tap the status to check the connection again */
+    obj_set_clickable(chip, true);
+    lv_obj_set_ext_click_area(chip, SC(8));
+    lv_obj_set_style_bg_color(chip, lv_color_hex(C_CARD_HI), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(chip, status_chip_cb, LV_EVENT_CLICKED, NULL);
 }
 
 static void reset_widget_refs(void) {
     s_tabview = NULL;
     memset(s_rail_btn, 0, sizeof(s_rail_btn));
-    s_header_led = s_header_status = NULL;
+    s_header_led = s_header_status = s_header_spin = NULL;
     s_lbl_mode_desc = s_lbl_interval_desc = NULL;
     s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
     s_lbl_conn_sub = NULL;
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
+    s_disp_scroller = NULL;
     memset(s_swatch, 0, sizeof(s_swatch));
     memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
+    s_grp_continuous = s_grp_induction = NULL;
+    s_lbl_illum_desc = s_lbl_aimer_desc = s_sw_blink = NULL;
+    s_sound_group = s_lbl_mute_desc = NULL;
 }
 
-static uint32_t isqrt32(uint32_t x) {
-    uint32_t r = 0, bit = 1u << 30;
-    while (bit > x) bit >>= 2;
-    while (bit) {
-        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
-        else r >>= 1;
-        bit >>= 2;
+/* Resolution factor (smaller side vs 480x320) -> UI scale. A gentle curve
+ * (about factor^0.7): big screens get bigger UI, without making a 10" look like
+ * a stretched 3.5". No libm needed. */
+static float scale_curve(float f) {
+    static const float X[] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 5.0f, 6.0f, 8.0f };
+    static const float Y[] = { 0.62f, 1.0f, 1.33f, 1.62f, 1.90f, 2.16f, 2.40f, 2.64f, 3.09f, 3.50f, 4.29f };
+    const int n = (int)(sizeof(X) / sizeof(X[0]));
+    if (f <= X[0]) return Y[0];
+    for (int i = 1; i < n; i++) {
+        if (f <= X[i]) return Y[i - 1] + (Y[i] - Y[i - 1]) * (f - X[i - 1]) / (X[i] - X[i - 1]);
     }
-    return r;
+    return Y[n - 1];
 }
 
-/* Pixels per inch of the screen. See the header for the order of sources. */
-static float estimate_dpi(const scanner_config_ctx_t *ctx, lv_display_t *disp, int32_t w, int32_t h) {
-    float diag_px = (float)isqrt32((uint32_t)(w * w + h * h));
-    if (ctx && ctx->screen_diag_in > 0.5f) return diag_px / ctx->screen_diag_in;
-
-    int32_t dpi = disp ? lv_display_get_dpi(disp) : LV_DPI_DEF;
-    if (dpi > 0 && dpi != LV_DPI_DEF) return (float)dpi;
-
-    /* Guess for kiosk panels from 3.5" to 10" */
-    float inch;
-    if (diag_px <= 650.0f) inch = 3.5f;        /* 480x320 */
-    else if (diag_px <= 1250.0f) inch = 7.0f;  /* 800x480, 1024x600 */
-    else inch = 10.1f;                         /* 1280x800, 1920x1080, ... */
-    return diag_px / inch;
+/* Scale before limiting it to the fonts that are enabled */
+static float raw_screen_scale(const scanner_config_ctx_t *ctx) {
+    float sc;
+    if (ctx && ctx->ui_scale > 0.1f) {
+        sc = ctx->ui_scale;
+    } else {
+        lv_display_t *disp = lv_display_get_default();
+        int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
+        int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
+        float fx = (float)w / 480.0f, fy = (float)h / 320.0f;
+        if (h > w) { fx = (float)w / 320.0f; fy = (float)h / 480.0f; } /* portrait */
+        sc = scale_curve(fx < fy ? fx : fy);
+    }
+    uint8_t pct = (ctx && ctx->settings_scale_pct) ? ctx->settings_scale_pct : 100;
+    sc *= (float)pct / 100.0f;
+    if (sc < 0.6f) sc = 0.6f;
+    if (sc > 6.0f) sc = 6.0f;
+    return sc;
 }
 
 float scanner_config_screen_scale(const scanner_config_ctx_t *ctx) {
-    lv_display_t *disp = lv_display_get_default();
-    int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
-    int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
-    float sc = estimate_dpi(ctx, disp, w, h) / 160.0f;
-    if (sc < 0.75f) sc = 0.75f;
-    if (sc > 4.0f) sc = 4.0f;
+    float sc = raw_screen_scale(ctx);
+    /* Don't grow boxes past what the text can follow: body text is 16 dp, so with
+     * fonts up to N px the layout stops at about N/16 (+15%). Enable bigger fonts
+     * in lv_conf.h to lift this. A fixed ctx->ui_scale is used as given. */
+    if (!(ctx && ctx->ui_scale > 0.1f)) {
+        float font_cap = (float)largest_font_px() / 16.0f * 1.15f;
+        if (font_cap < 1.0f) font_cap = 1.0f;
+        if (sc > font_cap) sc = font_cap;
+    }
     return sc;
+}
+
+/* ---- Menu colours from the kiosk theme ---- */
+static uint32_t mix_rgb(uint32_t a, uint32_t b, uint32_t t /* 0..255, amount of b */) {
+    uint32_t r = (((a >> 16) & 0xFF) * (255 - t) + ((b >> 16) & 0xFF) * t) / 255;
+    uint32_t g = (((a >> 8) & 0xFF) * (255 - t) + ((b >> 8) & 0xFF) * t) / 255;
+    uint32_t bl = ((a & 0xFF) * (255 - t) + (b & 0xFF) * t) / 255;
+    return (r << 16) | (g << 8) | bl;
+}
+
+/* Relative luminance 0..1 (sRGB, gamma approximated by squaring) */
+static float lum(uint32_t c) {
+    float r = (float)((c >> 16) & 0xFF) / 255.0f, g = (float)((c >> 8) & 0xFF) / 255.0f, b = (float)(c & 0xFF) / 255.0f;
+    return 0.2126f * r * r + 0.7152f * g * g + 0.0722f * b * b;
+}
+
+/* WCAG contrast ratio, 1..21 */
+static float contrast_ratio(uint32_t a, uint32_t b) {
+    float la = lum(a), lb = lum(b);
+    if (la < lb) { float t = la; la = lb; lb = t; }
+    return (la + 0.05f) / (lb + 0.05f);
+}
+
+static void theme_apply(void) {
+    const scanner_ui_style_t *st = &s_ctx->ui_style;
+    uint32_t bg = st->bg_color_hex, card = st->surface_color_hex;
+    uint32_t text = st->text_color_hex, accent = st->accent_color_hex;
+    bool light = lum(card) > 0.35f;
+
+    /* Cards must stand out a little from the background */
+    if (contrast_ratio(bg, card) < 1.08f) card = mix_rgb(bg, light ? 0x000000 : 0xFFFFFF, 18);
+    /* Text must be readable on the cards (WCAG AA 4.5:1), otherwise use black or white */
+    if (contrast_ratio(text, card) < 4.5f) text = contrast_text(card);
+    /* Accent must be visible on the cards */
+    if (contrast_ratio(accent, card) < 2.0f) accent = light ? 0x2563EB : 0x89B4FA;
+
+    c_bg = bg;
+    c_panel = mix_rgb(bg, card, 128);
+    c_card = card;
+    c_card_hi = mix_rgb(card, text, 30);
+    c_border = mix_rgb(card, text, 56);
+    c_text = text;
+    c_subtext = mix_rgb(text, card, 70);
+    c_muted = mix_rgb(text, card, 110);
+    c_accent = accent;
+    c_on_accent = contrast_text(accent);
+    /* Status colours: pastel on dark themes, deeper shades on light themes */
+    c_ok = light ? 0x15803D : 0xA6E3A1;
+    c_warn = light ? 0xB45309 : 0xF9E2AF;
+    c_err = light ? 0xDC2626 : 0xF38BA8;
+}
+
+bool scanner_config_is_light_theme(const scanner_config_ctx_t *ctx) {
+    return ctx && lum(ctx->ui_style.surface_color_hex) > 0.35f;
 }
 
 /* Build (or rebuild) the settings screen and show the given tab. */
 static void build_screen(int active_tab) {
     lv_obj_t *old = s_cfg_scr;
+
+    /* When rebuilding (theme or size change), keep the page scrolled where it was */
+    int32_t keep_scroll = 0;
+    if (old && s_tabview) {
+        lv_obj_t *pg = (active_tab == 3 && s_disp_scroller) ? s_disp_scroller
+                                                            : lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
+        if (pg) keep_scroll = lv_obj_get_scroll_y(pg);
+    }
     reset_widget_refs();
+    theme_apply(); /* menu colours follow the kiosk theme */
 
     lv_display_t *disp = lv_display_get_default();
     int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
     int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
 
     /* Physical scale: dp -> px, times the user's S/M/L/XL choice */
-    uint8_t pct = s_ctx->settings_scale_pct ? s_ctx->settings_scale_pct : 100;
-    s_scale = scanner_config_screen_scale(s_ctx) * ((float)pct / 100.0f);
-    if (s_scale < 0.75f) s_scale = 0.75f;
-    if (s_scale > 4.0f) s_scale = 4.0f;
+    s_scale = scanner_config_screen_scale(s_ctx); /* includes the user's S..XXL choice */
 
     /* Fonts follow the dp scale, but never go below a size that is readable on a kiosk */
     s_font_small = scanner_config_get_font((uint8_t)LV_MAX(SC(13), 12));
@@ -1692,7 +2432,7 @@ static void build_screen(int active_tab) {
     int32_t rail_w = SC(96);
     int32_t content_w = w - rail_w - 2 * PAGE_PAD;
     float content_dp = (float)content_w / s_scale;
-    s_cols = (content_dp >= 1100.0f) ? 3 : (content_dp >= 680.0f) ? 2 : 1;
+    s_cols = (content_dp >= 1100.0f) ? 3 : (content_dp >= 640.0f) ? 2 : 1;
     s_content_w = content_w;
 
     s_cfg_scr = lv_obj_create(NULL);
@@ -1720,19 +2460,27 @@ static void build_screen(int active_tab) {
     /* No swiping between tabs, so dragging a slider can't change the tab by accident */
     obj_set_scrollable(lv_tabview_get_content(s_tabview), false);
 
-    lv_obj_t *t_scan = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[0]), 2);
-    lv_obj_t *t_fb   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 2);
-    lv_obj_t *t_disp = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 4);
-    lv_obj_t *t_sys  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[3]), 4);
+    lv_obj_t *t_scan   = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[0]), 3);
+    lv_obj_t *t_lights = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 3);
+    lv_obj_t *t_sound  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 2);
+    lv_obj_t *t_disp   = lv_tabview_add_tab(s_tabview, TAB_NAMES[3]); /* laid out by build_display_page */
+    lv_obj_t *t_sys    = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[4]), 4);
 
     build_scan_page(t_scan);
-    build_feedback_page(t_fb);
+    build_lights_page(t_lights);
+    build_sound_page(t_sound);
     build_display_page(t_disp);
     build_system_page(t_sys);
     update_conn_labels();
 
-    if (active_tab < 0 || active_tab > 3) active_tab = 0;
+    if (active_tab < 0 || active_tab >= TAB_COUNT) active_tab = 0;
     rail_select((uint32_t)active_tab);
+    if (keep_scroll) {
+        lv_obj_t *pg = (active_tab == 3 && s_disp_scroller) ? s_disp_scroller
+                                                            : lv_obj_get_child(lv_tabview_get_content(s_tabview), active_tab);
+        lv_obj_update_layout(s_cfg_scr);
+        if (pg) lv_obj_scroll_to_y(pg, keep_scroll, LV_ANIM_OFF);
+    }
 
     if (old) { /* rebuilding in place */
         lv_screen_load(s_cfg_scr);
@@ -1747,14 +2495,7 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
     ctx->serial_fd = serial_fd;
-    ctx->read_mode = SCANNER_MODE_TRIGGER;
-    ctx->same_code_interval = SCANNER_INTERVAL_OFF;
-    ctx->buzzer_level = 2;
-    ctx->lighting_enabled = true;
-    ctx->collimation_enabled = true;
-    ctx->good_read_prompt_enabled = true;
-    ctx->baud_rate = SCANNER_BAUD_9600;
-    ctx->terminator = SCANNER_TERM_CRLF;
+    set_scanner_factory_defaults(ctx); /* what the scanner does out of the box */
 
     ctx->ui_style.bg_color_hex = THEMES[0].bg;
     ctx->ui_style.surface_color_hex = THEMES[0].surface;
@@ -1766,17 +2507,29 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
 
     scanner_config_load(ctx, SCANNER_CONFIG_FILE);
 
-    /* If a faster baud rate was saved, open the host side at that speed too */
-    if (ctx->baud_rate == SCANNER_BAUD_115200 && cmd_available(&CMD_BAUD_115200)) {
-        apply_host_baud_rate(serial_fd, ctx->baud_rate);
-    } else {
-        ctx->baud_rate = SCANNER_BAUD_9600;
-    }
+    /* If another baud rate was saved, open the host side at that speed too */
+    if (ctx->baud_rate != SCANNER_BAUD_9600) apply_host_baud_rate(serial_fd, ctx->baud_rate);
     s_ctx = ctx;
+    scanner_config_request_from_scanner(ctx); /* replies are read through scanner_config_rx_filter() */
 }
 
 void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
-    if (ctx) ctx->serial_fd = serial_fd;
+    if (!ctx || ctx->serial_fd == serial_fd) return;
+    bool was_open = ctx->serial_fd >= 0;
+    ctx->serial_fd = serial_fd;
+    s_rx_acc_len = 0;
+    s_probe_pending = false;
+    s_link = (serial_fd >= 0) ? SCANNER_LINK_OK : SCANNER_LINK_DISCONNECTED;
+    if (serial_fd >= 0) {
+        s_last_rx_tick = lv_tick_get();
+        if (ctx->baud_rate != SCANNER_BAUD_9600) apply_host_baud_rate(serial_fd, ctx->baud_rate);
+        scanner_config_request_from_scanner(ctx); /* it may have been changed while away */
+        if (s_cfg_scr && !was_open) toast_show(TOAST_OK, "Scanner connected");
+    } else {
+        s_sync = SYNC_IDLE;
+        if (s_cfg_scr && was_open) toast_show(TOAST_ERR, "Scanner disconnected");
+    }
+    update_conn_labels();
 }
 
 void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
@@ -1785,6 +2538,7 @@ void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
     s_return_scr = parent_scr ? parent_scr : lv_screen_active();
     s_dirty = false;
     build_screen(0);
+    scanner_config_request_from_scanner(ctx); /* show what the scanner is really set to */
     lv_screen_load_anim(s_cfg_scr, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
 }
 
@@ -1829,13 +2583,27 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     FILE *f = fopen(tmp, "w");
     if (!f) return false;
     fprintf(f, "# YonuKiosk settings (written automatically)\n");
+    static const unsigned BAUD_BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
+    /* Scanner */
     fprintf(f, "read_mode=%d\n", (int)ctx->read_mode);
-    fprintf(f, "same_code_interval=%d\n", (int)ctx->same_code_interval);
+    fprintf(f, "same_code=%d\n", (int)ctx->same_code_interval);
+    fprintf(f, "scan_timeout=%u\n", (unsigned)ctx->scan_timeout_idx);
+    fprintf(f, "break_time_ds=%u\n", (unsigned)ctx->break_time_ds);
+    fprintf(f, "sensitivity=%u\n", (unsigned)ctx->sensitivity);
+    fprintf(f, "stable_time=%u\n", (unsigned)ctx->stable_time_idx);
+    fprintf(f, "codes_1d=%d\ncodes_qr=%d\ncodes_datamatrix=%d\ncodes_pdf417=%d\n", ctx->codes_1d,
+            ctx->codes_qr, ctx->codes_datamatrix, ctx->codes_pdf417);
+    fprintf(f, "lighting_mode=%d\n", (int)ctx->lighting_mode);
+    fprintf(f, "aimer_mode=%d\n", (int)ctx->aimer_mode);
+    fprintf(f, "aimer_blink=%d\n", ctx->aimer_blink);
+    fprintf(f, "good_read_led=%d\n", ctx->good_read_led);
     fprintf(f, "buzzer_level=%u\n", (unsigned)ctx->buzzer_level);
-    fprintf(f, "lighting=%d\n", ctx->lighting_enabled ? 1 : 0);
-    fprintf(f, "collimation=%d\n", ctx->collimation_enabled ? 1 : 0);
-    fprintf(f, "good_read_prompt=%d\n", ctx->good_read_prompt_enabled ? 1 : 0);
-    fprintf(f, "baud_rate=%d\n", (int)ctx->baud_rate);
+    fprintf(f, "good_read_prompt=%d\n", ctx->good_read_prompt_enabled);
+    fprintf(f, "startup_beep=%d\n", ctx->startup_beep);
+    fprintf(f, "muted=%d\n", ctx->muted);
+    fprintf(f, "baud_bps=%u\n", BAUD_BPS[ctx->baud_rate < SCANNER_BAUD_COUNT ? ctx->baud_rate : 0]);
+    fprintf(f, "setup_codes=%d\n", ctx->setup_codes_enabled);
+    /* Kiosk */
     fprintf(f, "bg_color=%06X\n", (unsigned)ctx->ui_style.bg_color_hex);
     fprintf(f, "surface_color=%06X\n", (unsigned)ctx->ui_style.surface_color_hex);
     fprintf(f, "accent_color=%06X\n", (unsigned)ctx->ui_style.accent_color_hex);
@@ -1864,21 +2632,39 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
         long n = strtol(val, NULL, 10);
         uint32_t hex = (uint32_t)strtoul(val, NULL, 16) & 0xFFFFFFu;
 
-        if (!strcmp(key, "read_mode") && n >= 0 && n < SCANNER_MODE_COUNT) ctx->read_mode = (scanner_read_mode_t)n;
-        else if (!strcmp(key, "same_code_interval") && n >= 0 && n < SCANNER_INTERVAL_COUNT)
+#define IN(lo, hi) (n >= (lo) && n <= (hi))
+        if (!strcmp(key, "read_mode") && IN(0, SCANNER_MODE_COUNT - 1)) ctx->read_mode = (scanner_read_mode_t)n;
+        else if (!strcmp(key, "same_code") && IN(0, SCANNER_INTERVAL_COUNT - 1))
             ctx->same_code_interval = (scanner_same_code_interval_t)n;
-        else if (!strcmp(key, "buzzer_level") && n >= 0 && n <= 3) ctx->buzzer_level = (uint8_t)n;
-        else if (!strcmp(key, "lighting")) ctx->lighting_enabled = (n != 0);
-        else if (!strcmp(key, "collimation")) ctx->collimation_enabled = (n != 0);
+        else if (!strcmp(key, "scan_timeout") && IN(0, 4)) ctx->scan_timeout_idx = (uint8_t)n;
+        else if (!strcmp(key, "break_time_ds") && IN(0, 99)) ctx->break_time_ds = (uint8_t)n;
+        else if (!strcmp(key, "sensitivity") && IN(0, 3)) ctx->sensitivity = (uint8_t)n;
+        else if (!strcmp(key, "stable_time") && IN(0, 2)) ctx->stable_time_idx = (uint8_t)n;
+        else if (!strcmp(key, "codes_1d")) ctx->codes_1d = (n != 0);
+        else if (!strcmp(key, "codes_qr")) ctx->codes_qr = (n != 0);
+        else if (!strcmp(key, "codes_datamatrix")) ctx->codes_datamatrix = (n != 0);
+        else if (!strcmp(key, "codes_pdf417")) ctx->codes_pdf417 = (n != 0);
+        else if (!strcmp(key, "lighting_mode") && IN(0, 2)) ctx->lighting_mode = (scanner_light_mode_t)n;
+        else if (!strcmp(key, "aimer_mode") && IN(0, 2)) ctx->aimer_mode = (scanner_light_mode_t)n;
+        else if (!strcmp(key, "aimer_blink")) ctx->aimer_blink = (n != 0);
+        else if (!strcmp(key, "good_read_led")) ctx->good_read_led = (n != 0);
+        else if (!strcmp(key, "buzzer_level") && IN(1, 3)) ctx->buzzer_level = (uint8_t)n;
         else if (!strcmp(key, "good_read_prompt")) ctx->good_read_prompt_enabled = (n != 0);
-        else if (!strcmp(key, "baud_rate") && n >= 0 && n < SCANNER_BAUD_COUNT) ctx->baud_rate = (scanner_baud_rate_t)n;
+        else if (!strcmp(key, "startup_beep")) ctx->startup_beep = (n != 0);
+        else if (!strcmp(key, "muted")) ctx->muted = (n != 0);
+        else if (!strcmp(key, "baud_bps")) {
+            static const long BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
+            for (int b = 0; b < SCANNER_BAUD_COUNT; b++) if (BPS[b] == n) ctx->baud_rate = (scanner_baud_rate_t)b;
+        }
+        else if (!strcmp(key, "setup_codes")) ctx->setup_codes_enabled = (n != 0);
         else if (!strcmp(key, "bg_color")) ctx->ui_style.bg_color_hex = hex;
         else if (!strcmp(key, "surface_color")) ctx->ui_style.surface_color_hex = hex;
         else if (!strcmp(key, "accent_color")) ctx->ui_style.accent_color_hex = hex;
         else if (!strcmp(key, "text_color")) ctx->ui_style.text_color_hex = hex;
-        else if (!strcmp(key, "text_size_px") && (n == 0 || (n >= 8 && n <= 120))) ctx->ui_style.text_size_px = (uint8_t)n;
-        else if (!strcmp(key, "result_hold_ms") && n >= 0 && n <= 600000) ctx->result_hold_ms = (uint32_t)n;
-        else if (!strcmp(key, "settings_scale_pct") && n >= 50 && n <= 200) ctx->settings_scale_pct = (uint8_t)n;
+        else if (!strcmp(key, "text_size_px") && (n == 0 || IN(8, 120))) ctx->ui_style.text_size_px = (uint8_t)n;
+        else if (!strcmp(key, "result_hold_ms") && IN(0, 600000)) ctx->result_hold_ms = (uint32_t)n;
+        else if (!strcmp(key, "settings_scale_pct") && IN(50, 200)) ctx->settings_scale_pct = (uint8_t)n;
+#undef IN
     }
     fclose(f);
     return true;

@@ -10,20 +10,20 @@
  *   LV_USE_MSGBOX, LV_USE_LED, LV_USE_LABEL
  *   At least LV_FONT_MONTSERRAT_12 and LV_FONT_MONTSERRAT_14.
  *   Any other Montserrat size you enable (16, 20, 24, 28...) is found
- *   automatically: it is offered as a kiosk text size and used by the settings
- *   screen on large or high-density displays. Recommended: 12 14 16 20 24 28,
- *   plus 36 and 48 for 7" and 10" screens, so the scanned code can be shown large.
+ *   automatically and used when the screen is big.
+ *   IMPORTANT for big screens: text can only be as big as the largest font you
+ *   enable. Enable these so text grows with the screen:
+ *     12 14 16 18 20 22 24 28 32 36 40 48
+ *   (System tab shows a warning when a bigger font is needed than is enabled.)
  *
- * Screen sizes (3.5" to 10"):
- *   Sizes are based on the physical size of the screen, not its resolution, so a
- *   button is about the same size under your finger on every display
- *   (touch targets are at least ~7.5 mm). Wide screens show cards side by side
- *   instead of stretching them. The physical size is found from, in order:
- *     1. ctx->screen_diag_in, if you set it (e.g. 3.5f, 7.0f, 10.1f)
- *     2. lv_display_set_dpi(), if you set it to something other than LV_DPI_DEF
- *     3. a guess from the resolution (480x320 = 3.5", 800x480 and 1024x600 = 7",
- *        bigger = 10.1")
- *   The user can also pick S / M / L / XL on the System tab.
+ * Screen sizes:
+ *   The UI grows with the screen resolution on a gentle curve, so a big screen,
+ *   which people view from further away, gets bigger buttons and text:
+ *     480x320 = x1.0   800x480 = x1.3   1024x600 = x1.55
+ *     1280x800 = x1.9  1920x1080 = x2.3
+ *   Wide screens also show cards side by side.
+ *   The user can make everything smaller or bigger (S / M / L / XL / XXL) on the
+ *   System tab. To force a scale yourself, set ctx->ui_scale (e.g. 2.0f).
  */
 
 #include "lvgl/lvgl.h"
@@ -40,43 +40,45 @@ extern "C" {
 #define SCANNER_CONFIG_FILE "/etc/yonukiosk/settings.conf"
 #endif
 
-/* Commands whose bytes have not been checked on the real scanner are not sent:
- * their controls are greyed out and marked "Not set up".
- * Build with -DSCANNER_ALLOW_UNVERIFIED_CMDS=1 to send them anyway. */
-#ifndef SCANNER_ALLOW_UNVERIFIED_CMDS
-#define SCANNER_ALLOW_UNVERIFIED_CMDS 0
-#endif
+/* All scanner commands come from the GM69 manual, Appendix 6 ("Serial Port
+ * Instruction"), and are built by scanner_ssi_build_param(). */
 
 typedef enum {
-    SCANNER_MODE_TRIGGER = 0,
-    SCANNER_MODE_HOLD,
-    SCANNER_MODE_CONTINUOUS,
-    SCANNER_MODE_INDUCTION,
+    SCANNER_MODE_TRIGGER = 0,   /* manual: button trigger */
+    SCANNER_MODE_HOLD,          /* manual: button holding */
+    SCANNER_MODE_CONTINUOUS,    /* factory default */
+    SCANNER_MODE_INDUCTION,     /* automatic induction ("auto-sense") */
+    SCANNER_MODE_HOST,          /* "Touch screen": the kiosk starts/stops decoding (host mode) */
     SCANNER_MODE_COUNT
 } scanner_read_mode_t;
 
 typedef enum {
     SCANNER_INTERVAL_OFF = 0,
+    SCANNER_INTERVAL_0_5S,      /* factory default */
     SCANNER_INTERVAL_1S,
     SCANNER_INTERVAL_3S,
     SCANNER_INTERVAL_5S,
     SCANNER_INTERVAL_7S,
-    SCANNER_INTERVAL_INF,
+    SCANNER_INTERVAL_INF,       /* same code never read twice in a row */
     SCANNER_INTERVAL_COUNT
 } scanner_same_code_interval_t;
 
 typedef enum {
-    SCANNER_BAUD_9600 = 0,
+    SCANNER_BAUD_9600 = 0,      /* factory default */
+    SCANNER_BAUD_19200,
+    SCANNER_BAUD_38400,
+    SCANNER_BAUD_57600,
     SCANNER_BAUD_115200,
     SCANNER_BAUD_COUNT
 } scanner_baud_rate_t;
 
+/* Illumination and aimer: */
 typedef enum {
-    SCANNER_TERM_NONE = 0,
-    SCANNER_TERM_CR,
-    SCANNER_TERM_LF,
-    SCANNER_TERM_CRLF
-} scanner_terminator_t;
+    SCANNER_LIGHT_AUTO = 0,     /* on only while reading (factory default) */
+    SCANNER_LIGHT_ON,           /* always on */
+    SCANNER_LIGHT_OFF,          /* always off */
+    SCANNER_LIGHT_COUNT
+} scanner_light_mode_t;
 
 typedef struct {
     uint32_t bg_color_hex;      /* screen background          */
@@ -94,25 +96,43 @@ typedef void (*scanner_config_cb_t)(struct scanner_config_ctx_s *ctx);
 typedef struct scanner_config_ctx_s {
     int serial_fd;
 
-    /* Scanner settings */
+    /* Scanner settings (Scan tab) */
     scanner_read_mode_t          read_mode;
     scanner_same_code_interval_t same_code_interval;
-    uint8_t                      buzzer_level;   /* 0 = mute, 1 = low, 2 = medium, 3 = high */
-    bool                         lighting_enabled;
-    bool                         collimation_enabled;
-    bool                         good_read_prompt_enabled;
+    uint8_t                      scan_timeout_idx;   /* 3 s, 5 s, 10 s, 20 s, never */
+    uint8_t                      break_time_ds;      /* continuous: pause between reads, 0.1 s units */
+    uint8_t                      sensitivity;        /* auto-sense: 1 high, 2 medium, 3 low */
+    uint8_t                      stable_time_idx;    /* auto-sense: 0.3 s, 0.5 s, 1 s */
+    bool                         codes_1d;           /* barcode types */
+    bool                         codes_qr;
+    bool                         codes_datamatrix;
+    bool                         codes_pdf417;
+
+    /* Lights tab */
+    scanner_light_mode_t         lighting_mode;      /* illumination */
+    scanner_light_mode_t         aimer_mode;         /* aiming light (collimation) */
+    bool                         aimer_blink;
+    bool                         good_read_led;
+
+    /* Sound tab */
+    uint8_t                      buzzer_level;       /* 1 = low, 2 = medium, 3 = high */
+    bool                         good_read_prompt_enabled; /* beep on good read */
+    bool                         startup_beep;
+    bool                         muted;              /* silent mode: all scanner sounds off,
+                                                        other sound settings are kept */
+
+    /* System tab */
     scanner_baud_rate_t          baud_rate;
-    scanner_terminator_t         terminator;
-    bool                         prefix_suffix_enabled;
-    bool                         code_id_enabled;
+    bool                         setup_codes_enabled; /* scanner accepts setup barcodes */
 
     /* Kiosk settings */
     scanner_ui_style_t ui_style;
     uint32_t           result_hold_ms;            /* 0 = keep the result until the next scan */
 
     /* Settings screen sizing */
-    float   screen_diag_in;       /* physical diagonal in inches, 0 = detect automatically */
-    uint8_t settings_scale_pct;   /* user size choice: 85 (S), 100 (M), 120 (L), 140 (XL) */
+    float   ui_scale;             /* 0 = automatic from resolution; or a fixed scale, e.g. 2.0f */
+    uint8_t settings_scale_pct;   /* user size choice for both screens: 85 (S), 100 (M),
+                                     120 (L), 140 (XL), 170 (XXL) */
 
     /* Called when a display setting changes (live) and when the settings screen closes. */
     scanner_config_cb_t on_style_changed;
@@ -121,6 +141,8 @@ typedef struct scanner_config_ctx_s {
 
 /* Fill ctx with defaults, then load SCANNER_CONFIG_FILE if it exists. */
 void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd);
+/* Tell the settings module the port was closed (-1) or (re)opened. On a new port
+ * it applies the saved baud rate to the host side and reads the scanner's settings. */
 void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd);
 
 /* Open the settings screen. Back returns to parent_scr. */
@@ -134,7 +156,7 @@ void scanner_config_notify_scan(const char *barcode);
 /* Largest enabled Montserrat font that is <= px (or the smallest one enabled). */
 const lv_font_t *scanner_config_get_font(uint8_t px);
 
-/* px per dp for this display (physical size, see "Screen sizes" above).
+/* px per dp for this display, including the user's size choice (see "Screen sizes" above).
  * Use it to size your own screens: px = dp * scanner_config_screen_scale(ctx). */
 float scanner_config_screen_scale(const scanner_config_ctx_t *ctx);
 
@@ -142,21 +164,80 @@ float scanner_config_screen_scale(const scanner_config_ctx_t *ctx);
  * (wrapping onto several lines if needed). Good for long barcodes. */
 const lv_font_t *scanner_config_fit_font(const char *text, int32_t want_px, int32_t max_w, int32_t max_h);
 
+/* True when the theme's card colour is light, so status colours should be darker */
+bool scanner_config_is_light_theme(const scanner_config_ctx_t *ctx);
+
 /* Kept for older code: applies only the background and text colours to a screen. */
 void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_scr);
 
 bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path);
 bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path);
 
+/* ---- Reading the scanner's current settings ----
+ * The scanner answers a PARAM_REQUEST with its current values. Call
+ * scanner_config_rx_filter() on every chunk read from the serial port (even an
+ * empty one, so timeouts are handled): it takes out the scanner's binary replies
+ * (ACK/NAK and parameter values), applies the values to ctx, and leaves only the
+ * barcode bytes in buf. Returns how many barcode bytes are left.
+ * buf must have room for cap bytes (a few bytes may be held back between calls).
+ * Note: the GM69 manual names PARAM_REQUEST but doesn't print its format; the
+ * standard SSI format is used ([len] C7 04 00 [params] [checksum]). */
+size_t scanner_config_rx_filter(scanner_config_ctx_t *ctx, uint8_t *buf, size_t len, size_t cap);
+
+/* ---- Detecting a disconnected or silent scanner ----
+ * Call scanner_config_link_check() about once a second. It returns:
+ *   SCANNER_LINK_DISCONNECTED  no serial port (ctx->serial_fd < 0)
+ *   SCANNER_LINK_NO_RESPONSE   port is open but the scanner stopped answering
+ *                              (wired UART unplugged, scanner without power)
+ *   SCANNER_LINK_OK            otherwise
+ * After 5 s without any data from the scanner it sends a small parameter
+ * request and expects an answer within ~2 s. This check only starts once the
+ * scanner has answered at least once, so a scanner that never answers
+ * requests is not reported as silent. */
+typedef enum {
+    SCANNER_LINK_OK = 0,
+    SCANNER_LINK_NO_RESPONSE,
+    SCANNER_LINK_DISCONNECTED
+} scanner_link_t;
+scanner_link_t scanner_config_link_check(scanner_config_ctx_t *ctx);
+
+/* ---- Touch screen mode (scanner in host mode) ----
+ * START_DECODE / STOP_DECODE from the manual (Table 6-1). Only work while the
+ * scanner is in host mode (read_mode == SCANNER_MODE_HOST). The scanner stops by
+ * itself after a successful read or when the scan timeout runs out. */
+bool scanner_config_start_decode(scanner_config_ctx_t *ctx);
+bool scanner_config_stop_decode(scanner_config_ctx_t *ctx);
+
+/* Scan timeout in ms for the current setting (0 = never) */
+uint32_t scanner_config_scan_timeout_ms(const scanner_config_ctx_t *ctx);
+
+/* State of the last "read settings" request, e.g. to show a spinner while checking */
+typedef enum {
+    SCANNER_SYNC_IDLE = 0,
+    SCANNER_SYNC_WAITING,       /* request sent, waiting for the answer (up to 2 s) */
+    SCANNER_SYNC_DONE,          /* the scanner answered */
+    SCANNER_SYNC_FAILED         /* no answer */
+} scanner_sync_t;
+scanner_sync_t scanner_config_sync_state(void);
+
+/* Ask the scanner for its current settings (also done by scanner_config_init()
+ * and when the settings screen opens). */
+bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx);
+
+/* Print request/reply bytes to stderr, to check the exchange on real hardware */
+#ifndef SCANNER_CONFIG_LOG_SYNC
+#define SCANNER_CONFIG_LOG_SYNC 1
+#endif
+
 /* Send raw bytes to the scanner. */
 bool scanner_send_raw_cmd(scanner_config_ctx_t *ctx, const uint8_t *cmd, size_t len, const char *desc);
 
-/* Build a Zebra-SSI style PARAM_SEND frame, the format your checked GM69
- * commands use:
- *   [len] C6 04 08 00 [F2] [param] [value] [chk_hi] [chk_lo]
- * Set extended=true for parameters that need the F2 prefix.
+/* Build a PARAM_SEND frame as listed in the GM69 manual, Appendix 6:
+ *   [len] C6 04 08 00 [prefix] [param] [value] [chk_hi] [chk_lo]
+ * prefix: 0 for none, or 0xF0..0xF3 for extended parameters.
+ * The checksum is the two's complement of the byte sum.
  * Returns the frame length (9 or 10), or 0 if out_size is too small. */
-size_t scanner_ssi_build_param(uint8_t param, uint8_t value, bool extended,
+size_t scanner_ssi_build_param(uint8_t prefix, uint8_t param, uint8_t value,
                                uint8_t *out, size_t out_size);
 
 #ifdef __cplusplus
