@@ -62,68 +62,6 @@ static bool prepare(sqlite3_stmt **st, const char *sql) {
     return true;
 }
 
-/* Does table.column exist? (to upgrade databases made by the older version) */
-static bool has_column(const char *table, const char *column) {
-    char sql[96];
-    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table);
-    sqlite3_stmt *st = NULL;
-    bool found = false;
-    if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            const unsigned char *name = sqlite3_column_text(st, 1);
-            if (name && strcmp((const char *)name, column) == 0) found = true;
-        }
-    }
-    sqlite3_finalize(st);
-    return found;
-}
-
-static bool table_exists(const char *table) {
-    sqlite3_stmt *st = NULL;
-    bool found = false;
-    if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
-        found = (sqlite3_step(st) == SQLITE_ROW);
-    }
-    sqlite3_finalize(st);
-    return found;
-}
-
-/* Earlier versions stored each time twice (text + ms) and the first version had
- * no scans.action. Rebuild such tables with only the ms columns, keeping every
- * row. Works on any SQLite version (no ALTER TABLE DROP COLUMN needed). */
-static bool upgrade_old_tables(void) {
-    bool ok = true;
-    if (table_exists("scans") && has_column("scans", "scanned_at")) {
-        const char *action = has_column("scans", "action") ? "action" : "NULL";
-        char copy[256];
-        snprintf(copy, sizeof(copy), "INSERT INTO scans_new (id, code, unix_ms, action)"
-                                     " SELECT id, code, unix_ms, %s FROM scans;", action);
-        ok = exec_sql("BEGIN;") &&
-             exec_sql("CREATE TABLE scans_new (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL,"
-                      " unix_ms INTEGER NOT NULL, action TEXT);") &&
-             exec_sql(copy) &&
-             exec_sql("DROP TABLE scans;") &&
-             exec_sql("ALTER TABLE scans_new RENAME TO scans;") &&
-             exec_sql("COMMIT;");
-        if (!ok) exec_sql("ROLLBACK;");
-        else fprintf(stderr, "[scan_log] upgraded table scans (times now only in unix_ms)\n");
-    }
-    if (ok && table_exists("checkins") && has_column("checkins", "check_in")) {
-        ok = exec_sql("BEGIN;") &&
-             exec_sql("CREATE TABLE checkins_new (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL,"
-                      " check_in_ms INTEGER NOT NULL, check_out_ms INTEGER, duration_s INTEGER);") &&
-             exec_sql("INSERT INTO checkins_new (id, code, check_in_ms, check_out_ms, duration_s)"
-                      " SELECT id, code, check_in_ms, check_out_ms, duration_s FROM checkins;") &&
-             exec_sql("DROP TABLE checkins;") &&
-             exec_sql("ALTER TABLE checkins_new RENAME TO checkins;") &&
-             exec_sql("COMMIT;");
-        if (!ok) exec_sql("ROLLBACK;");
-        else fprintf(stderr, "[scan_log] upgraded table checkins (times now only in *_ms)\n");
-    }
-    return ok;
-}
-
 bool scan_log_open(const char *path) {
     if (s_db) return true;
     if (!path) path = SCAN_LOG_FILE;
@@ -143,10 +81,8 @@ bool scan_log_open(const char *path) {
     exec_sql("PRAGMA journal_mode=WAL;");
     exec_sql("PRAGMA synchronous=NORMAL;");
 
-    /* Times are stored only as ms since 1970 (UTC). Databases from earlier
-     * versions also had text copies of the times; those columns are removed. */
-    bool ok = upgrade_old_tables() &&
-              exec_sql("CREATE TABLE IF NOT EXISTS scans ("
+    /* Times are stored only as ms since 1970 (UTC) */
+    bool ok = exec_sql("CREATE TABLE IF NOT EXISTS scans ("
                        " id         INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code       TEXT    NOT NULL,"
                        " unix_ms    INTEGER NOT NULL,"
