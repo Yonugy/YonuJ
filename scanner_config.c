@@ -406,6 +406,7 @@ static int s_confirm_arg;
 
 /* Colour picker */
 static lv_obj_t *s_picker = NULL;
+static lv_obj_t *s_pin = NULL;   /* PIN pad overlay */
 static lv_obj_t *s_picker_preview;
 static lv_obj_t *s_picker_hex_lbl;
 static lv_obj_t *s_sl_h, *s_sl_s, *s_sl_v;
@@ -416,6 +417,9 @@ static uint32_t s_picker_hex;
 
 static void build_screen(int active_tab);
 static void reset_widget_refs(void);
+static void style_setup(void);
+static void change_pin_btn_cb(lv_event_t *e);
+static void open_settings_now(void);
 static float raw_screen_scale(const scanner_config_ctx_t *ctx);
 
 /* =========================================================================
@@ -751,7 +755,7 @@ static void sync_refresh_cb(lv_timer_t *t) {
     LV_UNUSED(t);
     s_sync_refresh = NULL;
     if (!s_cfg_scr) return;
-    if (s_picker || s_confirm) { /* don't redraw under an open dialog: try again shortly */
+    if (s_picker || s_confirm || s_pin) { /* don't redraw under an open dialog: try again shortly */
         s_sync_refresh = lv_timer_create(sync_refresh_cb, 500, NULL);
         lv_timer_set_repeat_count(s_sync_refresh, 1);
         return;
@@ -2076,6 +2080,10 @@ static void build_system_page(lv_obj_t *page) {
     s_seg_baud = seg_create(card, BAUD_MAP, 2, (uint32_t)s_ctx->baud_rate, baud_cb);
     update_conn_labels();
 
+    card = make_section(page, "SECURITY");
+    lv_obj_t *prow = make_row(card, "Settings PIN", "6 digits, asked every time Settings opens", false, NULL);
+    make_button(prow, "Change", C_CARD_HI, C_TEXT, change_pin_btn_cb, NULL);
+
     card = make_section(page, "SCANNER");
     lv_obj_t *rrow = make_row(card, "Read from scanner", "Ask the scanner for its current settings", false, NULL);
     make_button(rrow, LV_SYMBOL_DOWNLOAD, C_CARD_HI, C_TEXT, read_scanner_btn_cb, NULL);
@@ -2117,9 +2125,11 @@ static void build_system_page(lv_obj_t *page) {
 /* =========================================================================
  *  Screen
  * ========================================================================= */
+static void pin_close(void);
 static void close_overlays(void) {
     picker_close();
     confirm_close();
+    pin_close();
 }
 
 static void back_cb(lv_event_t *e) {
@@ -2404,6 +2414,16 @@ bool scanner_config_is_light_theme(const scanner_config_ctx_t *ctx) {
     return ctx && lum(ctx->ui_style.surface_color_hex) > 0.35f;
 }
 
+/* Colours, scale and fonts for the settings screen and the PIN pad */
+static void style_setup(void) {
+    theme_apply();                                /* menu colours follow the kiosk theme */
+    s_scale = scanner_config_screen_scale(s_ctx); /* includes the user's S..XXL choice */
+    /* Fonts follow the scale, but never go below a size that is readable on a kiosk */
+    s_font_small = scanner_config_get_font((uint8_t)LV_MAX(SC(13), 12));
+    s_font_body = scanner_config_get_font((uint8_t)LV_MAX(SC(16), 14));
+    s_font_title = scanner_config_get_font((uint8_t)LV_MAX(SC(20), 16));
+}
+
 /* Build (or rebuild) the settings screen and show the given tab. */
 static void build_screen(int active_tab) {
     lv_obj_t *old = s_cfg_scr;
@@ -2416,19 +2436,11 @@ static void build_screen(int active_tab) {
         if (pg) keep_scroll = lv_obj_get_scroll_y(pg);
     }
     reset_widget_refs();
-    theme_apply(); /* menu colours follow the kiosk theme */
+    style_setup();
 
     lv_display_t *disp = lv_display_get_default();
     int32_t w = disp ? lv_display_get_horizontal_resolution(disp) : 480;
     int32_t h = disp ? lv_display_get_vertical_resolution(disp) : 320;
-
-    /* Physical scale: dp -> px, times the user's S/M/L/XL choice */
-    s_scale = scanner_config_screen_scale(s_ctx); /* includes the user's S..XXL choice */
-
-    /* Fonts follow the dp scale, but never go below a size that is readable on a kiosk */
-    s_font_small = scanner_config_get_font((uint8_t)LV_MAX(SC(13), 12));
-    s_font_body = scanner_config_get_font((uint8_t)LV_MAX(SC(16), 14));
-    s_font_title = scanner_config_get_font((uint8_t)LV_MAX(SC(20), 16));
 
     /* Columns: use extra width for more cards side by side, not for wider cards */
     int32_t rail_w = SC(96);
@@ -2466,7 +2478,7 @@ static void build_screen(int active_tab) {
     lv_obj_t *t_lights = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[1]), 3);
     lv_obj_t *t_sound  = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[2]), 2);
     lv_obj_t *t_disp   = lv_tabview_add_tab(s_tabview, TAB_NAMES[3]); /* laid out by build_display_page */
-    lv_obj_t *t_sys    = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[4]), 4);
+    lv_obj_t *t_sys    = make_page(lv_tabview_add_tab(s_tabview, TAB_NAMES[4]), 5);
 
     build_scan_page(t_scan);
     build_lights_page(t_lights);
@@ -2488,6 +2500,288 @@ static void build_screen(int active_tab) {
         lv_screen_load(s_cfg_scr);
         lv_obj_delete_async(old);
     }
+}
+
+/* =========================================================================
+ *  PIN for opening Settings (6 digits, default 000000)
+ *  Stored in settings.json as a SHA-256 hash, not the digits.
+ *  Forgotten PIN: delete the "security" section from settings.json.
+ * ========================================================================= */
+#define PIN_LEN       6
+#define PIN_MAX_TRIES 5
+#define PIN_LOCK_S    30
+#define PIN_DEFAULT   "000000"
+
+typedef enum { PIN_UNLOCK, PIN_NEW, PIN_CONFIRM } pin_mode_t;
+
+static lv_obj_t *s_pin_box, *s_pin_title, *s_pin_msg, *s_pin_pad;
+static lv_obj_t *s_pin_dots[PIN_LEN];
+static char s_pin_buf[PIN_LEN + 1], s_pin_first[PIN_LEN + 1];
+static int s_pin_n = 0;
+static pin_mode_t s_pin_mode;
+static int s_pin_fails = 0;
+static int s_pin_lock_left = 0;              /* seconds left in a lockout */
+static lv_timer_t *s_pin_lock_timer = NULL;
+
+/* Compact SHA-256 (FIPS 180-4) for the PIN hash */
+static void sha256_hex(const char *msg, char out[65]) {
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+    uint32_t h[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 };
+    size_t len = strlen(msg), total = ((len + 9 + 63) / 64) * 64;
+    uint8_t buf[128] = { 0 };                  /* PIN messages are short: at most 2 blocks */
+    if (total > sizeof(buf)) { out[0] = '\0'; return; }
+    memcpy(buf, msg, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) buf[total - 1 - i] = (uint8_t)(bits >> (8 * i));
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+    for (size_t blk = 0; blk < total; blk += 64) {
+        uint32_t w[64], a[8];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((uint32_t)buf[blk + 4 * i] << 24) | ((uint32_t)buf[blk + 4 * i + 1] << 16) |
+                   ((uint32_t)buf[blk + 4 * i + 2] << 8) | buf[blk + 4 * i + 3];
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        memcpy(a, h, sizeof(a));
+        for (int i = 0; i < 64; i++) {
+            uint32_t t1 = a[7] + (ROR(a[4], 6) ^ ROR(a[4], 11) ^ ROR(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + K[i] + w[i];
+            uint32_t t2 = (ROR(a[0], 2) ^ ROR(a[0], 13) ^ ROR(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
+            memmove(a + 1, a, 7 * sizeof(uint32_t));
+            a[4] += t1;
+            a[0] = t1 + t2;
+        }
+        for (int i = 0; i < 8; i++) h[i] += a[i];
+    }
+#undef ROR
+    for (int i = 0; i < 8; i++) snprintf(out + 8 * i, 9, "%08x", (unsigned)h[i]);
+}
+
+static void pin_hash(const char *pin, char out[65]) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "yonukiosk-pin:%s", pin);
+    sha256_hex(msg, out);
+}
+
+static bool pin_matches(const char *pin) {
+    char h[65], def[65];
+    pin_hash(pin, h);
+    if (s_ctx->pin_hash[0]) return strcmp(h, s_ctx->pin_hash) == 0;
+    pin_hash(PIN_DEFAULT, def);                /* no PIN set yet: 000000 */
+    return strcmp(h, def) == 0;
+}
+
+static void pin_close(void) {
+    if (s_pin_lock_timer) { lv_timer_delete(s_pin_lock_timer); s_pin_lock_timer = NULL; }
+    if (s_pin) { lv_obj_delete_async(s_pin); s_pin = NULL; }
+}
+
+static void pin_show_dots(void) {
+    for (int i = 0; i < PIN_LEN; i++) {
+        bool on = i < s_pin_n;
+        lv_obj_set_style_bg_opa(s_pin_dots[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(s_pin_dots[i], lv_color_hex(on ? C_ACCENT : C_MUTED), 0);
+    }
+}
+
+static void pin_set_text(const char *title, const char *msg, uint32_t msg_color) {
+    if (title) lv_label_set_text(s_pin_title, title);
+    lv_label_set_text(s_pin_msg, msg ? msg : "");
+    lv_obj_set_style_text_color(s_pin_msg, lv_color_hex(msg_color), 0);
+}
+
+/* Wrong PIN: shake the box sideways */
+static void pin_shake_exec(void *obj, int32_t v) {
+    int32_t amp = SC(14) * (1000 - v) / 1000;
+    lv_obj_set_style_translate_x((lv_obj_t *)obj, amp * lv_trigo_sin((int16_t)((v * 1440 / 1000) % 360)) / 32767, 0);
+}
+static void pin_shake(void) {
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_pin_box);
+    lv_anim_set_values(&a, 0, 1000);
+    lv_anim_set_duration(&a, 420);
+    lv_anim_set_exec_cb(&a, pin_shake_exec);
+    lv_anim_start(&a);
+}
+
+static void pin_lock_tick(lv_timer_t *t) {
+    LV_UNUSED(t);
+    if (!s_pin) return;
+    if (--s_pin_lock_left > 0) {
+        char m[64];
+        snprintf(m, sizeof(m), "Too many wrong tries. Try again in %d s", s_pin_lock_left);
+        pin_set_text(NULL, m, C_ERR);
+        return;
+    }
+    lv_timer_delete(s_pin_lock_timer);
+    s_pin_lock_timer = NULL;
+    s_pin_fails = 0;
+    lv_obj_remove_state(s_pin_pad, LV_STATE_DISABLED);
+    pin_set_text(NULL, "", C_MUTED);
+}
+
+static void pin_start_lockout(void) {
+    s_pin_lock_left = PIN_LOCK_S + 1;
+    lv_obj_add_state(s_pin_pad, LV_STATE_DISABLED);
+    s_pin_lock_timer = lv_timer_create(pin_lock_tick, 1000, NULL);
+    pin_lock_tick(NULL);
+}
+
+/* All 6 digits typed */
+static void pin_complete_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    if (!s_pin) return;
+    char entered[PIN_LEN + 1];
+    memcpy(entered, s_pin_buf, sizeof(entered));
+    s_pin_n = 0;
+    s_pin_buf[0] = '\0';
+
+    if (s_pin_mode == PIN_UNLOCK) {
+        if (pin_matches(entered)) {
+            s_pin_fails = 0;
+            pin_close();
+            open_settings_now();
+            return;
+        }
+        pin_shake();
+        if (++s_pin_fails >= PIN_MAX_TRIES) {
+            pin_start_lockout();
+        } else {
+            char m[64];
+            snprintf(m, sizeof(m), "Wrong PIN. %d %s left.", PIN_MAX_TRIES - s_pin_fails,
+                     PIN_MAX_TRIES - s_pin_fails == 1 ? "try" : "tries");
+            pin_set_text(NULL, m, C_ERR);
+        }
+    } else if (s_pin_mode == PIN_NEW) {
+        memcpy(s_pin_first, entered, sizeof(s_pin_first));
+        s_pin_mode = PIN_CONFIRM;
+        pin_set_text("Enter the new PIN again", "", C_MUTED);
+    } else { /* PIN_CONFIRM */
+        if (strcmp(entered, s_pin_first) == 0) {
+            pin_hash(entered, s_ctx->pin_hash);
+            pin_close();
+            bool saved = scanner_config_save(s_ctx, SCANNER_CONFIG_FILE); /* save straight away */
+            toast_show(saved ? TOAST_OK : TOAST_WARN, saved ? "PIN changed" : "PIN changed, but could not be saved");
+            return;
+        }
+        pin_shake();
+        s_pin_mode = PIN_NEW;
+        pin_set_text("Enter a new 6-digit PIN", "The two PINs didn't match. Try again.", C_ERR);
+    }
+    pin_show_dots();
+}
+
+static void pin_key_cb(lv_event_t *e) {
+    lv_obj_t *bm = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
+    const char *txt = lv_buttonmatrix_get_button_text(bm, id);
+    if (!txt || !s_pin || s_pin_lock_timer) return;
+    if (strcmp(txt, "Cancel") == 0) { pin_close(); return; }
+    if (strcmp(txt, LV_SYMBOL_BACKSPACE) == 0) {
+        if (s_pin_n > 0) s_pin_buf[--s_pin_n] = '\0';
+    } else if (txt[0] >= '0' && txt[0] <= '9' && s_pin_n < PIN_LEN) {
+        s_pin_buf[s_pin_n++] = txt[0];
+        s_pin_buf[s_pin_n] = '\0';
+        if (s_pin_n == PIN_LEN) { /* let the last dot show, then check */
+            lv_timer_t *t = lv_timer_create(pin_complete_cb, 150, NULL);
+            lv_timer_set_repeat_count(t, 1);
+        }
+    }
+    if (s_pin_mode == PIN_UNLOCK && s_pin_n == 1 && s_pin_fails == 0) pin_set_text(NULL, "", C_MUTED);
+    pin_show_dots();
+}
+
+static void pin_open(pin_mode_t mode) {
+    if (s_pin) return;
+    s_pin_mode = mode;
+    s_pin_n = 0;
+    s_pin_buf[0] = '\0';
+
+    lv_display_t *disp = lv_display_get_default();
+    int32_t w = lv_display_get_horizontal_resolution(disp);
+    int32_t h = lv_display_get_vertical_resolution(disp);
+    /* Short landscape screens (3.5"): text on the left, keypad on the right */
+    bool side_by_side = w > h && (float)h / s_scale < 460.0f;
+
+    s_pin = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_pin);
+    lv_obj_set_size(s_pin, w, h);
+    lv_obj_set_style_bg_opa(s_pin, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_pin, lv_color_hex(C_BG), 0);
+    obj_set_clickable(s_pin, true);            /* block touches to the screen behind */
+    lv_obj_set_flex_flow(s_pin, side_by_side ? LV_FLEX_FLOW_ROW : LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_pin, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(s_pin, SC(16), 0);
+    lv_obj_set_style_pad_gap(s_pin, side_by_side ? SC(28) : SC(20), 0);
+
+    /* Title, dots and message */
+    s_pin_box = make_plain(s_pin);
+    lv_obj_set_flex_flow(s_pin_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_pin_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(s_pin_box, SC(16), 0);
+    if (side_by_side) lv_obj_set_width(s_pin_box, LV_MIN(SC(200), w / 2 - SC(40)));
+    s_pin_title = make_label(s_pin_box, mode == PIN_UNLOCK ? "Enter PIN" : "Enter a new 6-digit PIN",
+                             s_font_title, C_TEXT);
+    lv_obj_set_style_text_align(s_pin_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_pin_title, LV_LABEL_LONG_WRAP);
+    if (side_by_side) lv_obj_set_width(s_pin_title, lv_pct(100));
+    lv_obj_t *dots = make_plain(s_pin_box);
+    lv_obj_set_flex_flow(dots, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(dots, SC(12), 0);
+    for (int i = 0; i < PIN_LEN; i++) {
+        s_pin_dots[i] = make_plain(dots);
+        lv_obj_set_size(s_pin_dots[i], SC(16), SC(16));
+        lv_obj_set_style_radius(s_pin_dots[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(s_pin_dots[i], lv_color_hex(C_ACCENT), 0);
+        lv_obj_set_style_border_width(s_pin_dots[i], SC(2), 0);
+    }
+    s_pin_msg = make_label(s_pin_box, mode == PIN_UNLOCK ? "to open Settings" : "", s_font_small, C_MUTED);
+    lv_obj_set_style_text_align(s_pin_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_pin_msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_pin_msg, side_by_side ? lv_pct(100) : LV_MIN(SC(320), w - SC(32)));
+
+    /* Keypad: big keys, at least 48 dp */
+    static const char *const MAP[] = { "1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n",
+                                       "Cancel", "0", LV_SYMBOL_BACKSPACE, "" };
+    s_pin_pad = lv_buttonmatrix_create(s_pin);
+    lv_buttonmatrix_set_map(s_pin_pad, MAP);
+    int32_t key_h = side_by_side ? LV_MIN(SC(58), (h - SC(32) - 3 * SC(8)) / 4) : SC(64);
+    lv_obj_set_size(s_pin_pad, side_by_side ? LV_MIN(SC(300), w / 2) : LV_MIN(SC(340), w - SC(32)),
+                    4 * key_h + 3 * SC(8));
+    lv_obj_set_style_bg_opa(s_pin_pad, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_pin_pad, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_pin_pad, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_gap(s_pin_pad, SC(8), LV_PART_MAIN);
+    lv_obj_set_style_outline_width(s_pin_pad, 0, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_radius(s_pin_pad, SC(14), LV_PART_ITEMS);
+    lv_obj_set_style_shadow_width(s_pin_pad, 0, LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(s_pin_pad, LV_OPA_COVER, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_pin_pad, lv_color_hex(C_CARD), LV_PART_ITEMS);
+    lv_obj_set_style_text_color(s_pin_pad, lv_color_hex(C_TEXT), LV_PART_ITEMS);
+    lv_obj_set_style_text_font(s_pin_pad, s_font_title, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_pin_pad, lv_color_hex(C_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(s_pin_pad, lv_color_hex(C_ON_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_opa(s_pin_pad, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(s_pin_pad, pin_key_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    pin_show_dots();
+    if (mode == PIN_UNLOCK && s_pin_fails >= PIN_MAX_TRIES) pin_start_lockout(); /* still locked out */
+}
+
+static void change_pin_btn_cb(lv_event_t *e) {
+    LV_UNUSED(e);
+    pin_open(PIN_NEW); /* already inside Settings: no need for the current PIN */
 }
 
 /* =========================================================================
@@ -2534,14 +2828,20 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
     update_conn_labels();
 }
 
-void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
-    if (!ctx || s_cfg_scr) return;
-    s_ctx = ctx;
-    s_return_scr = parent_scr ? parent_scr : lv_screen_active();
+/* Called once the PIN was entered correctly */
+static void open_settings_now(void) {
     s_dirty = false;
     build_screen(0);
-    scanner_config_request_from_scanner(ctx); /* show what the scanner is really set to */
+    scanner_config_request_from_scanner(s_ctx); /* show what the scanner is really set to */
     lv_screen_load_anim(s_cfg_scr, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
+}
+
+void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
+    if (!ctx || s_cfg_scr || s_pin) return;
+    s_ctx = ctx;
+    s_return_scr = parent_scr ? parent_scr : lv_screen_active();
+    style_setup();
+    pin_open(PIN_UNLOCK); /* settings open only after the PIN */
 }
 
 bool scanner_config_is_open(void) {
@@ -2662,6 +2962,12 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     json_object_object_add(di, "interface_size", json_object_new_string(J_SIZE[size_idx]));
     json_object_object_add(root, "display", di);
 
+    if (ctx->pin_hash[0]) { /* only once a PIN was set; otherwise the default 000000 applies */
+        json_object *se = json_object_new_object();
+        json_object_object_add(se, "pin_sha256", json_object_new_string(ctx->pin_hash));
+        json_object_object_add(root, "security", se);
+    }
+
     /* Write to .tmp, then rename: a power cut can't leave a half-written file */
     char tmp[272];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -2772,6 +3078,9 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
     else if (j_int(di, "text_size", 8, 120, &i)) ctx->ui_style.text_size_px = (uint8_t)i;
     if (j_int(di, "result_hold_ms", 0, 600000, &i)) ctx->result_hold_ms = (uint32_t)i;
     if ((i = j_index(J_SIZE, SCALE_OPT_COUNT, j_str(di, "interface_size"))) >= 0) ctx->settings_scale_pct = SCALE_PCT[i];
+
+    const char *ph = j_str(j_get(root, "security"), "pin_sha256");
+    if (ph && strlen(ph) == 64 && strspn(ph, "0123456789abcdef") == 64) snprintf(ctx->pin_hash, sizeof(ctx->pin_hash), "%s", ph);
 
     json_object_put(root);
     return true;

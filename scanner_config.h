@@ -126,6 +126,9 @@ typedef struct scanner_config_ctx_s {
     scanner_baud_rate_t          baud_rate;
     bool                         setup_codes_enabled; /* scanner accepts setup barcodes */
 
+    /* PIN for opening Settings: SHA-256 hex of the 6-digit PIN, "" = default 000000 */
+    char                         pin_hash[65];
+
     /* Kiosk settings */
     scanner_ui_style_t ui_style;
     uint32_t           result_hold_ms;            /* 0 = keep the result until the next scan */
