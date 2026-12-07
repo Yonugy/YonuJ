@@ -35,9 +35,10 @@
 extern "C" {
 #endif
 
-/* Where settings are saved between reboots. Override with -DSCANNER_CONFIG_FILE=... */
+/* Where settings are saved between reboots, as JSON (needs json-c:
+ * apt install libjson-c-dev, link with json-c). Override with -DSCANNER_CONFIG_FILE=... */
 #ifndef SCANNER_CONFIG_FILE
-#define SCANNER_CONFIG_FILE "/etc/yonukiosk/settings.conf"
+#define SCANNER_CONFIG_FILE "/storage/pi/settings.json"
 #endif
 
 /* All scanner commands come from the GM69 manual, Appendix 6 ("Serial Port

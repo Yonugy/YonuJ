@@ -22,6 +22,8 @@
  */
 #include "scanner_config.h"
 
+#include <json-c/json.h>
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -2557,7 +2559,7 @@ void scanner_config_apply_ui_style(scanner_config_ctx_t *ctx, lv_obj_t *target_s
     lv_obj_set_style_text_color(target_scr, lv_color_hex(ctx->ui_style.text_color_hex), 0);
 }
 
-/* ---------- Saving and loading (key=value text file) ---------- */
+/* ---------- Saving and loading settings ---------- */
 static void mkdir_parent(const char *path) {
     char dir[256];
     snprintf(dir, sizeof(dir), "%s", path);
@@ -2574,98 +2576,203 @@ static void mkdir_parent(const char *path) {
     mkdir(dir, 0755);
 }
 
+/* ---- Settings file (JSON, via json-c) ----
+ * Values are stored as words ("continuous", "auto", "#1E1E2E") so the file can
+ * be read and edited by hand. Missing or unknown values keep their defaults. */
+static const char *const J_MODE[]     = { "trigger", "hold", "continuous", "auto_sense", "touch_screen" };
+static const char *const J_DUP[]      = { "off", "0.5s", "1s", "3s", "5s", "7s", "once" };
+static const char *const J_TIMEOUT[]  = { "3s", "5s", "10s", "20s", "never" };
+static const char *const J_SENS[]     = { "high", "medium", "low" };          /* stored 1..3 */
+static const char *const J_STABLE[]   = { "0.3s", "0.5s", "1s" };
+static const char *const J_LIGHT[]    = { "auto", "on", "off" };
+static const char *const J_VOLUME[]   = { "low", "medium", "high" };          /* stored 1..3 */
+static const char *const J_SIZE[]     = { "S", "M", "L", "XL", "XXL" };       /* SCALE_PCT order */
+static const int BAUD_BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
+
+static const char *j_word(const char *const *words, int n, int idx) {
+    return (idx >= 0 && idx < n) ? words[idx] : words[0];
+}
+
+/* Index of `word` in `words`, or -1 */
+static int j_index(const char *const *words, int n, const char *word) {
+    if (!word) return -1;
+    for (int i = 0; i < n; i++) if (strcmp(words[i], word) == 0) return i;
+    return -1;
+}
+
+static void j_color(json_object *o, const char *key, uint32_t hex) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "#%06X", (unsigned)(hex & 0xFFFFFFu));
+    json_object_object_add(o, key, json_object_new_string(buf));
+}
+
 bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     if (!ctx || !path) return false;
     mkdir_parent(path);
 
+    json_object *root = json_object_new_object();
+    json_object_object_add(root, "version", json_object_new_int(1));
+
+    json_object *sc = json_object_new_object();
+    json_object_object_add(sc, "read_mode", json_object_new_string(j_word(J_MODE, 5, ctx->read_mode)));
+    json_object_object_add(sc, "duplicate_filter", json_object_new_string(j_word(J_DUP, 7, ctx->same_code_interval)));
+    json_object_object_add(sc, "scan_timeout", json_object_new_string(j_word(J_TIMEOUT, 5, ctx->scan_timeout_idx)));
+    json_object_object_add(sc, "pause_between_reads_ms", json_object_new_int(ctx->break_time_ds * 100));
+    json_object_object_add(sc, "sensitivity", json_object_new_string(j_word(J_SENS, 3, ctx->sensitivity - 1)));
+    json_object_object_add(sc, "wait_before_reading", json_object_new_string(j_word(J_STABLE, 3, ctx->stable_time_idx)));
+    json_object *bc = json_object_new_object();
+    json_object_object_add(bc, "1d", json_object_new_boolean(ctx->codes_1d));
+    json_object_object_add(bc, "qr_code", json_object_new_boolean(ctx->codes_qr));
+    json_object_object_add(bc, "data_matrix", json_object_new_boolean(ctx->codes_datamatrix));
+    json_object_object_add(bc, "pdf417", json_object_new_boolean(ctx->codes_pdf417));
+    json_object_object_add(sc, "barcode_types", bc);
+    json_object_object_add(root, "scanner", sc);
+
+    json_object *li = json_object_new_object();
+    json_object_object_add(li, "illumination", json_object_new_string(j_word(J_LIGHT, 3, ctx->lighting_mode)));
+    json_object_object_add(li, "aiming_light", json_object_new_string(j_word(J_LIGHT, 3, ctx->aimer_mode)));
+    json_object_object_add(li, "aiming_light_blink", json_object_new_boolean(ctx->aimer_blink));
+    json_object_object_add(li, "good_read_light", json_object_new_boolean(ctx->good_read_led));
+    json_object_object_add(root, "lights", li);
+
+    json_object *so = json_object_new_object();
+    json_object_object_add(so, "muted", json_object_new_boolean(ctx->muted));
+    json_object_object_add(so, "volume", json_object_new_string(j_word(J_VOLUME, 3, ctx->buzzer_level - 1)));
+    json_object_object_add(so, "good_read_beep", json_object_new_boolean(ctx->good_read_prompt_enabled));
+    json_object_object_add(so, "power_on_beep", json_object_new_boolean(ctx->startup_beep));
+    json_object_object_add(root, "sound", so);
+
+    json_object *sy = json_object_new_object();
+    json_object_object_add(sy, "baud_rate", json_object_new_int(BAUD_BPS[ctx->baud_rate < SCANNER_BAUD_COUNT ? ctx->baud_rate : 0]));
+    json_object_object_add(sy, "setup_barcodes", json_object_new_boolean(ctx->setup_codes_enabled));
+    json_object_object_add(root, "system", sy);
+
+    json_object *di = json_object_new_object();
+    json_object *th = json_object_new_object();
+    j_color(th, "background", ctx->ui_style.bg_color_hex);
+    j_color(th, "card", ctx->ui_style.surface_color_hex);
+    j_color(th, "accent", ctx->ui_style.accent_color_hex);
+    j_color(th, "text", ctx->ui_style.text_color_hex);
+    json_object_object_add(di, "colors", th);
+    if (ctx->ui_style.text_size_px == 0) json_object_object_add(di, "text_size", json_object_new_string("auto"));
+    else json_object_object_add(di, "text_size", json_object_new_int(ctx->ui_style.text_size_px));
+    json_object_object_add(di, "result_hold_ms", json_object_new_int((int)ctx->result_hold_ms));
+    int size_idx = 1;
+    for (int i = 0; i < SCALE_OPT_COUNT; i++) if (SCALE_PCT[i] == ctx->settings_scale_pct) size_idx = i;
+    json_object_object_add(di, "interface_size", json_object_new_string(J_SIZE[size_idx]));
+    json_object_object_add(root, "display", di);
+
+    /* Write to .tmp, then rename: a power cut can't leave a half-written file */
     char tmp[272];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    const char *text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_NOSLASHESCAPE);
+    bool ok = false;
     FILE *f = fopen(tmp, "w");
-    if (!f) return false;
-    fprintf(f, "# YonuKiosk settings (written automatically)\n");
-    static const unsigned BAUD_BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
-    /* Scanner */
-    fprintf(f, "read_mode=%d\n", (int)ctx->read_mode);
-    fprintf(f, "same_code=%d\n", (int)ctx->same_code_interval);
-    fprintf(f, "scan_timeout=%u\n", (unsigned)ctx->scan_timeout_idx);
-    fprintf(f, "break_time_ds=%u\n", (unsigned)ctx->break_time_ds);
-    fprintf(f, "sensitivity=%u\n", (unsigned)ctx->sensitivity);
-    fprintf(f, "stable_time=%u\n", (unsigned)ctx->stable_time_idx);
-    fprintf(f, "codes_1d=%d\ncodes_qr=%d\ncodes_datamatrix=%d\ncodes_pdf417=%d\n", ctx->codes_1d,
-            ctx->codes_qr, ctx->codes_datamatrix, ctx->codes_pdf417);
-    fprintf(f, "lighting_mode=%d\n", (int)ctx->lighting_mode);
-    fprintf(f, "aimer_mode=%d\n", (int)ctx->aimer_mode);
-    fprintf(f, "aimer_blink=%d\n", ctx->aimer_blink);
-    fprintf(f, "good_read_led=%d\n", ctx->good_read_led);
-    fprintf(f, "buzzer_level=%u\n", (unsigned)ctx->buzzer_level);
-    fprintf(f, "good_read_prompt=%d\n", ctx->good_read_prompt_enabled);
-    fprintf(f, "startup_beep=%d\n", ctx->startup_beep);
-    fprintf(f, "muted=%d\n", ctx->muted);
-    fprintf(f, "baud_bps=%u\n", BAUD_BPS[ctx->baud_rate < SCANNER_BAUD_COUNT ? ctx->baud_rate : 0]);
-    fprintf(f, "setup_codes=%d\n", ctx->setup_codes_enabled);
-    /* Kiosk */
-    fprintf(f, "bg_color=%06X\n", (unsigned)ctx->ui_style.bg_color_hex);
-    fprintf(f, "surface_color=%06X\n", (unsigned)ctx->ui_style.surface_color_hex);
-    fprintf(f, "accent_color=%06X\n", (unsigned)ctx->ui_style.accent_color_hex);
-    fprintf(f, "text_color=%06X\n", (unsigned)ctx->ui_style.text_color_hex);
-    fprintf(f, "text_size_px=%u\n", (unsigned)ctx->ui_style.text_size_px);
-    fprintf(f, "result_hold_ms=%u\n", (unsigned)ctx->result_hold_ms);
-    fprintf(f, "settings_scale_pct=%u\n", (unsigned)ctx->settings_scale_pct);
-    bool ok = (fflush(f) == 0);
-    fsync(fileno(f));
-    ok = (fclose(f) == 0) && ok;
-    if (!ok || rename(tmp, path) != 0) { /* write to .tmp then rename, so power loss can't leave a half-written file */
-        unlink(tmp);
-        return false;
+    if (f) {
+        ok = fputs(text, f) >= 0 && fputc('\n', f) != EOF && fflush(f) == 0;
+        fsync(fileno(f));
+        ok = (fclose(f) == 0) && ok;
+        if (!ok || rename(tmp, path) != 0) { unlink(tmp); ok = false; }
     }
+    json_object_put(root);
+    return ok;
+}
+
+/* Small readers: change the field only if the value is present and valid */
+static json_object *j_get(json_object *o, const char *key) {
+    json_object *v = NULL;
+    return (o && json_object_object_get_ex(o, key, &v)) ? v : NULL;
+}
+static const char *j_str(json_object *o, const char *key) {
+    json_object *v = j_get(o, key);
+    return (v && json_object_is_type(v, json_type_string)) ? json_object_get_string(v) : NULL;
+}
+static void j_bool(json_object *o, const char *key, bool *out) {
+    json_object *v = j_get(o, key);
+    if (v && json_object_is_type(v, json_type_boolean)) *out = json_object_get_boolean(v);
+}
+static bool j_int(json_object *o, const char *key, int lo, int hi, int *out) {
+    json_object *v = j_get(o, key);
+    if (!v || !json_object_is_type(v, json_type_int)) return false;
+    int n = json_object_get_int(v);
+    if (n < lo || n > hi) return false;
+    *out = n;
     return true;
+}
+static void j_read_color(json_object *o, const char *key, uint32_t *out) {
+    const char *s = j_str(o, key);
+    if (s && s[0] == '#' && strlen(s) == 7 && strspn(s + 1, "0123456789abcdefABCDEF") == 6) {
+        *out = (uint32_t)strtoul(s + 1, NULL, 16);
+    }
 }
 
 bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
     if (!ctx || !path) return false;
     FILE *f = fopen(path, "r");
-    if (!f) return false;
-
-    char line[128], key[48], val[48];
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '#' || sscanf(line, " %47[^= ] = %47s", key, val) != 2) continue;
-        long n = strtol(val, NULL, 10);
-        uint32_t hex = (uint32_t)strtoul(val, NULL, 16) & 0xFFFFFFu;
-
-#define IN(lo, hi) (n >= (lo) && n <= (hi))
-        if (!strcmp(key, "read_mode") && IN(0, SCANNER_MODE_COUNT - 1)) ctx->read_mode = (scanner_read_mode_t)n;
-        else if (!strcmp(key, "same_code") && IN(0, SCANNER_INTERVAL_COUNT - 1))
-            ctx->same_code_interval = (scanner_same_code_interval_t)n;
-        else if (!strcmp(key, "scan_timeout") && IN(0, 4)) ctx->scan_timeout_idx = (uint8_t)n;
-        else if (!strcmp(key, "break_time_ds") && IN(0, 99)) ctx->break_time_ds = (uint8_t)n;
-        else if (!strcmp(key, "sensitivity") && IN(0, 3)) ctx->sensitivity = (uint8_t)n;
-        else if (!strcmp(key, "stable_time") && IN(0, 2)) ctx->stable_time_idx = (uint8_t)n;
-        else if (!strcmp(key, "codes_1d")) ctx->codes_1d = (n != 0);
-        else if (!strcmp(key, "codes_qr")) ctx->codes_qr = (n != 0);
-        else if (!strcmp(key, "codes_datamatrix")) ctx->codes_datamatrix = (n != 0);
-        else if (!strcmp(key, "codes_pdf417")) ctx->codes_pdf417 = (n != 0);
-        else if (!strcmp(key, "lighting_mode") && IN(0, 2)) ctx->lighting_mode = (scanner_light_mode_t)n;
-        else if (!strcmp(key, "aimer_mode") && IN(0, 2)) ctx->aimer_mode = (scanner_light_mode_t)n;
-        else if (!strcmp(key, "aimer_blink")) ctx->aimer_blink = (n != 0);
-        else if (!strcmp(key, "good_read_led")) ctx->good_read_led = (n != 0);
-        else if (!strcmp(key, "buzzer_level") && IN(1, 3)) ctx->buzzer_level = (uint8_t)n;
-        else if (!strcmp(key, "good_read_prompt")) ctx->good_read_prompt_enabled = (n != 0);
-        else if (!strcmp(key, "startup_beep")) ctx->startup_beep = (n != 0);
-        else if (!strcmp(key, "muted")) ctx->muted = (n != 0);
-        else if (!strcmp(key, "baud_bps")) {
-            static const long BPS[SCANNER_BAUD_COUNT] = { 9600, 19200, 38400, 57600, 115200 };
-            for (int b = 0; b < SCANNER_BAUD_COUNT; b++) if (BPS[b] == n) ctx->baud_rate = (scanner_baud_rate_t)b;
-        }
-        else if (!strcmp(key, "setup_codes")) ctx->setup_codes_enabled = (n != 0);
-        else if (!strcmp(key, "bg_color")) ctx->ui_style.bg_color_hex = hex;
-        else if (!strcmp(key, "surface_color")) ctx->ui_style.surface_color_hex = hex;
-        else if (!strcmp(key, "accent_color")) ctx->ui_style.accent_color_hex = hex;
-        else if (!strcmp(key, "text_color")) ctx->ui_style.text_color_hex = hex;
-        else if (!strcmp(key, "text_size_px") && (n == 0 || IN(8, 120))) ctx->ui_style.text_size_px = (uint8_t)n;
-        else if (!strcmp(key, "result_hold_ms") && IN(0, 600000)) ctx->result_hold_ms = (uint32_t)n;
-        else if (!strcmp(key, "settings_scale_pct") && IN(50, 200)) ctx->settings_scale_pct = (uint8_t)n;
-#undef IN
-    }
+    if (!f) return false; /* no file yet: keep the defaults */
+    char text[16384];
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
     fclose(f);
+    text[n] = '\0';
+
+    enum json_tokener_error err = json_tokener_success;
+    json_object *root = json_tokener_parse_verbose(text, &err);
+    if (!root || !json_object_is_type(root, json_type_object)) {
+        /* Broken file (e.g. a typo after editing by hand): keep it as .bad so
+         * it isn't lost when settings are next saved, and use the defaults */
+        char bad[272];
+        snprintf(bad, sizeof(bad), "%s.bad", path);
+        rename(path, bad);
+        fprintf(stderr, "[scanner_config] %s is not valid JSON (%s); moved to %s, using defaults\n",
+                path, json_tokener_error_desc(err), bad);
+        if (root) json_object_put(root);
+        return false;
+    }
+
+    int i;
+    json_object *sc = j_get(root, "scanner");
+    if ((i = j_index(J_MODE, 5, j_str(sc, "read_mode"))) >= 0) ctx->read_mode = (scanner_read_mode_t)i;
+    if ((i = j_index(J_DUP, 7, j_str(sc, "duplicate_filter"))) >= 0) ctx->same_code_interval = (scanner_same_code_interval_t)i;
+    if ((i = j_index(J_TIMEOUT, 5, j_str(sc, "scan_timeout"))) >= 0) ctx->scan_timeout_idx = (uint8_t)i;
+    if (j_int(sc, "pause_between_reads_ms", 0, 9900, &i)) ctx->break_time_ds = (uint8_t)(i / 100);
+    if ((i = j_index(J_SENS, 3, j_str(sc, "sensitivity"))) >= 0) ctx->sensitivity = (uint8_t)(i + 1);
+    if ((i = j_index(J_STABLE, 3, j_str(sc, "wait_before_reading"))) >= 0) ctx->stable_time_idx = (uint8_t)i;
+    json_object *bc = j_get(sc, "barcode_types");
+    j_bool(bc, "1d", &ctx->codes_1d);
+    j_bool(bc, "qr_code", &ctx->codes_qr);
+    j_bool(bc, "data_matrix", &ctx->codes_datamatrix);
+    j_bool(bc, "pdf417", &ctx->codes_pdf417);
+
+    json_object *li = j_get(root, "lights");
+    if ((i = j_index(J_LIGHT, 3, j_str(li, "illumination"))) >= 0) ctx->lighting_mode = (scanner_light_mode_t)i;
+    if ((i = j_index(J_LIGHT, 3, j_str(li, "aiming_light"))) >= 0) ctx->aimer_mode = (scanner_light_mode_t)i;
+    j_bool(li, "aiming_light_blink", &ctx->aimer_blink);
+    j_bool(li, "good_read_light", &ctx->good_read_led);
+
+    json_object *so = j_get(root, "sound");
+    j_bool(so, "muted", &ctx->muted);
+    if ((i = j_index(J_VOLUME, 3, j_str(so, "volume"))) >= 0) ctx->buzzer_level = (uint8_t)(i + 1);
+    j_bool(so, "good_read_beep", &ctx->good_read_prompt_enabled);
+    j_bool(so, "power_on_beep", &ctx->startup_beep);
+
+    json_object *sy = j_get(root, "system");
+    if (j_int(sy, "baud_rate", 0, 1000000, &i)) {
+        for (int b = 0; b < SCANNER_BAUD_COUNT; b++) if (BAUD_BPS[b] == i) ctx->baud_rate = (scanner_baud_rate_t)b;
+    }
+    j_bool(sy, "setup_barcodes", &ctx->setup_codes_enabled);
+
+    json_object *di = j_get(root, "display");
+    json_object *th = j_get(di, "colors");
+    j_read_color(th, "background", &ctx->ui_style.bg_color_hex);
+    j_read_color(th, "card", &ctx->ui_style.surface_color_hex);
+    j_read_color(th, "accent", &ctx->ui_style.accent_color_hex);
+    j_read_color(th, "text", &ctx->ui_style.text_color_hex);
+    const char *ts = j_str(di, "text_size");
+    if (ts && strcmp(ts, "auto") == 0) ctx->ui_style.text_size_px = 0;
+    else if (j_int(di, "text_size", 8, 120, &i)) ctx->ui_style.text_size_px = (uint8_t)i;
+    if (j_int(di, "result_hold_ms", 0, 600000, &i)) ctx->result_hold_ms = (uint32_t)i;
+    if ((i = j_index(J_SIZE, SCALE_OPT_COUNT, j_str(di, "interface_size"))) >= 0) ctx->settings_scale_pct = SCALE_PCT[i];
+
+    json_object_put(root);
     return true;
 }
