@@ -233,10 +233,10 @@ static void render_state(void) {
             lv_label_set_text(lbl_code, last_code);
             code_opa = LV_OPA_COVER;
             /* A repeat (scanned again too soon) shows the same times as the scan
-             * before it, with an "ALREADY ..." heading and a note that it wasn't counted */
+             * before it, with an "ALREADY ..." heading */
             bool repeat = (r->action == SCAN_ACTION_REPEAT);
             scan_action_t shown = repeat ? r->repeat_of : r->action;
-            const char * note = repeat ? "  (scanned again, not counted)" : r->saved ? "" : "  (not saved)";
+            const char * note = (repeat || r->saved) ? "" : "  (not saved)"; /* a repeat says ALREADY in the heading */
             if (shown == SCAN_ACTION_CHECK_IN) { /* back in stock: show how long it was out */
                 fmt_clock(r->in_ms, tin, sizeof(tin));
                 fmt_duration(r->duration_ms, dur, sizeof(dur));
