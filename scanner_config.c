@@ -726,6 +726,11 @@ static bool s_collecting = false;          /* a check is gathering the scanner's
 static int s_push_list[32];                /* settings (index into the wanted list) still to send */
 static int s_push_n = 0, s_push_i = 0, s_push_sent = 0;
 static lv_timer_t *s_push_timer = NULL;
+static uint32_t s_last_push_tick = 0;      /* when a correction was last sent */
+static bool s_any_pushed = false;
+static bool s_auto_paused = false;         /* scanner kept dropping off right after corrections: stop correcting */
+static int s_drop_streak = 0;              /* connects in a row that ended right after a correction */
+static bool s_sent_all_once = false;       /* "send everything" (no answer to reads) is done once per run */
 static int rep_page(uint8_t prefix) { return prefix == 0 ? 0 : (prefix >= 0xF0 && prefix <= 0xF3) ? prefix - 0xF0 + 1 : -1; }
 
 static void log_bytes(const char *what, const uint8_t *b, size_t n) {
@@ -780,7 +785,7 @@ static int build_wanted(const scanner_config_ctx_t *ctx, wanted_t *w, int cap) {
         uint8_t lvl = (ctx->buzzer_level >= 1 && ctx->buzzer_level <= 3) ? ctx->buzzer_level : 3;
         w[n++] = (wanted_t){ 0x00, 0x8C, BEEP_VAL[lvl - 1], "Beep volume" };
     }
-    if (n < cap && ctx->baud_rate < SCANNER_BAUD_COUNT) w[n++] = (wanted_t){ 0x00, 0x9C, BAUD_VAL[ctx->baud_rate], "Baud rate" };
+    /* Baud rate is left out on purpose: changing it restarts the scanner's port */
     return n;
 }
 
@@ -804,11 +809,16 @@ static void push_tick(lv_timer_t *t) {
 #if SCANNER_CONFIG_LOG_SYNC
     fprintf(stderr, "[scanner] set back: %s\n", it->title);
 #endif
-    if (scanner_send_raw_cmd(s_ctx, frame, n, it->title)) s_push_sent++;
+    if (scanner_send_raw_cmd(s_ctx, frame, n, it->title)) {
+        s_push_sent++;
+        s_any_pushed = true;
+        s_last_push_tick = lv_tick_get();
+    }
 }
 
 /* Queue the settings that differ from what the scanner reported (or all of them) */
 static void push_differences(bool all) {
+    if (s_auto_paused) return;
     wanted_t w[32];
     int n = build_wanted(s_ctx, w, 32);
     s_push_n = s_push_i = s_push_sent = 0;
@@ -816,7 +826,7 @@ static void push_differences(bool all) {
         int pg = rep_page(w[i].prefix);
         if (all || pg < 0 || s_rep[pg][w[i].param] != (int16_t)w[i].value) s_push_list[s_push_n++] = i;
     }
-    if (s_push_n == 0) return;
+    if (s_push_n == 0) { s_drop_streak = 0; return; } /* scanner matches: no loop */
     if (!s_push_timer) s_push_timer = lv_timer_create(push_tick, 80, NULL);
 }
 
@@ -830,7 +840,9 @@ static void sync_settle_cb(lv_timer_t *t) {
 /* One complete, checksum-valid frame from the scanner */
 static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) {
     uint8_t op = f[1];
-    if (op == 0xC6 || op == 0xD0) s_ever_replied = true; /* it answers: the silence check can be used */
+    /* Only an answer to a read proves the "are you there?" check will be answered.
+     * An ACK can be for a setting we sent, from a scanner that doesn't answer reads. */
+    if (op == 0xC6 && f[2] == 0x00) s_ever_replied = true;
     if (op == 0xC6 && f[2] == 0x00 && n >= 7) { /* PARAM_SEND from the scanner: current values */
         log_bytes("reply", f, n);
         bool asked = s_collecting;
@@ -926,8 +938,9 @@ static void sync_timeout_cb(lv_timer_t *t) {
     update_conn_labels();
     /* A scanner that has never answered a read may simply not support it: send it
      * everything once when it connects (not on every check, to spare its memory) */
-    if (s_check_on_connect && !s_ever_replied && s_ctx && s_ctx->serial_fd >= 0) {
-        fprintf(stderr, "[scanner] no answer to the settings read: sending all settings\n");
+    if (s_check_on_connect && !s_ever_replied && !s_sent_all_once && s_ctx && s_ctx->serial_fd >= 0) {
+        fprintf(stderr, "[scanner] no answer to the settings read: sending all settings (once)\n");
+        s_sent_all_once = true;
         push_differences(true);
     } else if (s_cfg_scr) {
         toast_show(TOAST_WARN, "The scanner didn't answer, so its settings couldn't be checked");
@@ -3061,6 +3074,18 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
     } else {
         s_sync = SYNC_IDLE;
         s_collecting = false;
+        /* Dropped off within 10 s of a correction: the scanner probably restarts when
+         * it gets one of these settings. Stop correcting so it can't loop. */
+        if (s_any_pushed && !s_auto_paused && lv_tick_elaps(s_last_push_tick) < 10000) {
+            /* Dropped off right after a correction. One restart can be the scanner
+             * applying it; three in a row means it loops, so stop correcting. */
+            if (++s_drop_streak >= 3) {
+                s_auto_paused = true;
+                fprintf(stderr, "[scanner] the scanner restarted after settings were sent, 3 times in a row: "
+                                "automatic correction paused until the app restarts\n");
+            }
+        }
+        if (s_push_timer) { lv_timer_delete(s_push_timer); s_push_timer = NULL; }
         if (s_cfg_scr && was_open) toast_show(TOAST_ERR, "Scanner disconnected");
     }
     update_conn_labels();
