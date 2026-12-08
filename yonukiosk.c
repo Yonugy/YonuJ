@@ -459,7 +459,7 @@ static void saver_show(void) {
     uint32_t dim = 0x9CA3AF; /* soft grey: readable, not glaring */
     saver_time = lv_label_create(saver_box);
     lv_label_set_text(saver_time, "");
-    lv_obj_set_style_text_font(saver_time, font_dp(48), 0);
+    lv_obj_set_style_text_font(saver_time, scanner_config_get_font(255), 0); /* biggest enabled font */
     lv_obj_set_style_text_color(saver_time, lv_color_hex(dim), 0);
     saver_date = lv_label_create(saver_box);
     lv_label_set_text(saver_date, "");
@@ -471,27 +471,9 @@ static void saver_show(void) {
     lv_obj_set_style_text_color(hint, lv_color_hex(0x6B7280), 0);
     lv_obj_set_style_margin_top(hint, K(10), 0);
 
-    /* Make the time big: about a quarter of the screen height (never wider than
-     * half the screen). Past the largest enabled font the label is zoomed, as the
-     * scanned code is; padding keeps the zoomed text inside the layout. */
-    lv_obj_update_layout(saver_box);
-    const lv_font_t * tf = lv_obj_get_style_text_font(saver_time, 0);
-    lv_point_t ts;
-    lv_text_get_size(&ts, "88:88", tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    int32_t sw = lv_display_get_horizontal_resolution(disp), sh = lv_display_get_vertical_resolution(disp);
-    if (ts.x > 0 && ts.y > 0) {
-        int32_t z = LV_MIN(sh / 4 * 256 / ts.y, sw / 2 * 256 / ts.x); /* 256 = 1x */
-        if (z > 256) {
-            if (z > 256 * 4) z = 256 * 4;
-            int32_t zw = ts.x * z / 256, zh = ts.y * z / 256;
-            lv_obj_set_width(saver_time, zw);
-            lv_obj_set_style_text_align(saver_time, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_pad_ver(saver_time, (zh - ts.y) / 2, 0);
-            lv_obj_set_style_transform_pivot_x(saver_time, lv_pct(50), 0);
-            lv_obj_set_style_transform_pivot_y(saver_time, lv_pct(50), 0);
-            lv_obj_set_style_transform_scale(saver_time, z, 0);
-        }
-    }
+    /* The time uses the biggest font this build has, at its real size: never
+     * zoomed, so it stays sharp. Enable LV_FONT_MONTSERRAT_48 in lv_conf.h for
+     * the biggest clock. */
 
     saver_moved_tick = 0;
     saver_update();
