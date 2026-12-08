@@ -239,9 +239,17 @@ scanner_sync_t scanner_config_sync_state(void);
  * scanner connects and when Settings opens. The app's settings always win. */
 bool scanner_config_check_scanner(scanner_config_ctx_t *ctx);
 
-/* Print request/reply bytes to stderr, to check the exchange on real hardware */
+/* All log lines of the app ([scanner], [scanner_config], [scan_log], serial
+ * port and TTY errors) go to stderr through SCANNER_LOG(). Set to 0 (here or
+ * with -DSCANNER_CONFIG_LOG_SYNC=0) to turn every one of them off. */
 #ifndef SCANNER_CONFIG_LOG_SYNC
 #define SCANNER_CONFIG_LOG_SYNC 1
+#endif
+#if SCANNER_CONFIG_LOG_SYNC
+#include <stdio.h>
+#define SCANNER_LOG(...) fprintf(stderr, __VA_ARGS__)
+#else
+#define SCANNER_LOG(...) ((void)0)
 #endif
 
 /* Send raw bytes to the scanner. */

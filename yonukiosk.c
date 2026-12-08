@@ -630,7 +630,7 @@ static void sig_vt_acquire(int signo) {
 void init_tty_graphics(const char * tty_path) {
     tty_fd = open(tty_path, O_RDWR | O_NOCTTY);
     if (tty_fd < 0) {
-        perror("Failed to open TTY");
+        SCANNER_LOG("Failed to open TTY: %s\n", strerror(errno));
         return;
     }
 
@@ -638,13 +638,13 @@ void init_tty_graphics(const char * tty_path) {
     sscanf(tty_path, "/dev/tty%d", &vt_num);
 
     if (ioctl(tty_fd, VT_ACTIVATE, vt_num) < 0) {
-        perror("Failed to activate VT");
+        SCANNER_LOG("Failed to activate VT: %s\n", strerror(errno));
     }
     if (ioctl(tty_fd, VT_WAITACTIVE, vt_num) < 0) {
-        perror("Failed to wait for active VT");
+        SCANNER_LOG("Failed to wait for active VT: %s\n", strerror(errno));
     }
     if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
-        perror("Failed to set KD_GRAPHICS");
+        SCANNER_LOG("Failed to set KD_GRAPHICS: %s\n", strerror(errno));
     }
 
     struct vt_mode vtm;
@@ -886,7 +886,7 @@ static void setup_serial(const char * port_path) {
     serial_fd = open(port_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (serial_fd < 0) {
         static bool reported = false; /* print once, not on every reconnect attempt */
-        if (!reported) perror("Error opening serial port");
+        if (!reported) SCANNER_LOG("Error opening serial port: %s\n", strerror(errno));
         reported = true;
         return;
     }

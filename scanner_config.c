@@ -734,14 +734,11 @@ static bool s_sent_all_once = false;       /* "send everything" (no answer to re
 static int rep_page(uint8_t prefix) { return prefix == 0 ? 0 : (prefix >= 0xF0 && prefix <= 0xF3) ? prefix - 0xF0 + 1 : -1; }
 
 static void log_bytes(const char *what, const uint8_t *b, size_t n) {
-#if SCANNER_CONFIG_LOG_SYNC
     if (s_quiet_log) return;
-    fprintf(stderr, "[scanner] %s:", what);
-    for (size_t i = 0; i < n; i++) fprintf(stderr, " %02X", b[i]);
-    fprintf(stderr, "\n");
-#else
+    SCANNER_LOG("[scanner] %s:", what);
+    for (size_t i = 0; i < n; i++) SCANNER_LOG(" %02X", b[i]);
+    SCANNER_LOG("\n");
     LV_UNUSED(what); LV_UNUSED(b); LV_UNUSED(n);
-#endif
 }
 
 static bool ssi_checksum_ok(const uint8_t *f, size_t n) {
@@ -841,7 +838,7 @@ static void push_tick(lv_timer_t *t) {
         lv_timer_delete(s_push_timer);
         s_push_timer = NULL;
         if (s_push_sent > 0) {
-            fprintf(stderr, "[scanner] %d setting%s put back to this app's values\n", s_push_sent, s_push_sent == 1 ? "" : "s");
+            SCANNER_LOG("[scanner] %d setting%s put back to this app's values\n", s_push_sent, s_push_sent == 1 ? "" : "s");
             if (s_cfg_scr) toast_show(TOAST_OK, "Scanner set back to these settings (%d changed)", s_push_sent);
         }
         return;
@@ -851,9 +848,7 @@ static void push_tick(lv_timer_t *t) {
     const wanted_t *it = &w[s_push_list[s_push_i++]];
     uint8_t frame[12];
     size_t n = scanner_ssi_build_param(it->prefix, it->param, it->value, frame, sizeof(frame));
-#if SCANNER_CONFIG_LOG_SYNC
-    fprintf(stderr, "[scanner] set back: %s\n", it->title);
-#endif
+    SCANNER_LOG("[scanner] set back: %s\n", it->title);
     s_last_sent_prefix = it->prefix;
     s_last_sent_param = it->param;
     s_last_sent_title = it->title;
@@ -880,7 +875,7 @@ static void push_differences(bool all) {
             scanner_config_save(s_ctx, SCANNER_CONFIG_FILE);
         }
         if (!all && v >= 0 && !rep_understood(&w[i], v)) {
-            fprintf(stderr, "[scanner] leaving \"%s\" alone: the scanner reports %02X, which this app doesn't know\n",
+            SCANNER_LOG("[scanner] leaving \"%s\" alone: the scanner reports %02X, which this app doesn't know\n",
                     w[i].title, v);
             continue;
         }
@@ -1002,7 +997,7 @@ static void sync_timeout_cb(lv_timer_t *t) {
     /* A scanner that has never answered a read may simply not support it: send it
      * everything once when it connects (not on every check, to spare its memory) */
     if (s_check_on_connect && !s_ever_replied && !s_sent_all_once && s_ctx && s_ctx->serial_fd >= 0) {
-        fprintf(stderr, "[scanner] no answer to the settings read: sending all settings (once)\n");
+        SCANNER_LOG("[scanner] no answer to the settings read: sending all settings (once)\n");
         s_sent_all_once = true;
         push_differences(true);
     } else if (s_cfg_scr) {
@@ -3146,11 +3141,11 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
             if (key_find(s_ctx->auto_suspect, s_ctx->auto_suspect_n, key) >= 0) {
                 key_remove(s_ctx->auto_suspect, &s_ctx->auto_suspect_n, key);
                 if (s_ctx->auto_skip_n < 8) s_ctx->auto_skip[s_ctx->auto_skip_n++] = key;
-                fprintf(stderr, "[scanner] the scanner disconnected right after \"%s\" was sent, again: "
+                SCANNER_LOG("[scanner] the scanner disconnected right after \"%s\" was sent, again: "
                                 "it won't be sent automatically any more\n", s_last_sent_title);
             } else {
                 if (s_ctx->auto_suspect_n < 8) s_ctx->auto_suspect[s_ctx->auto_suspect_n++] = key;
-                fprintf(stderr, "[scanner] the scanner disconnected right after \"%s\" was sent: "
+                SCANNER_LOG("[scanner] the scanner disconnected right after \"%s\" was sent: "
                                 "it won't be sent again until the app restarts\n", s_last_sent_title);
             }
             scanner_config_save(s_ctx, SCANNER_CONFIG_FILE);
@@ -3160,7 +3155,7 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
              * applying it; three in a row means it loops, so stop correcting. */
             if (++s_drop_streak >= 3) {
                 s_auto_paused = true;
-                fprintf(stderr, "[scanner] the scanner restarted after settings were sent, 3 times in a row: "
+                SCANNER_LOG("[scanner] the scanner restarted after settings were sent, 3 times in a row: "
                                 "automatic correction paused until the app restarts\n");
             }
         }
@@ -3400,7 +3395,7 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
         char bad[272];
         snprintf(bad, sizeof(bad), "%s.bad", path);
         rename(path, bad);
-        fprintf(stderr, "[scanner_config] %s is not valid JSON (%s); moved to %s, using defaults\n",
+        SCANNER_LOG("[scanner_config] %s is not valid JSON (%s); moved to %s, using defaults\n",
                 path, json_tokener_error_desc(err), bad);
         if (root) json_object_put(root);
         return false;

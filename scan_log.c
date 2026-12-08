@@ -2,6 +2,7 @@
  * scan_log.c - inventory check-in / check-out in SQLite (see scan_log.h)
  */
 #include "scan_log.h"
+#include "scanner_config.h" /* SCANNER_LOG */
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -47,7 +48,7 @@ static void make_parent_dirs(const char *path) {
 static bool exec_sql(const char *sql) {
     char *err = NULL;
     if (sqlite3_exec(s_db, sql, NULL, NULL, &err) != SQLITE_OK) {
-        fprintf(stderr, "[scan_log] %s: %s\n", sql, err ? err : "error");
+        SCANNER_LOG("[scan_log] %s: %s\n", sql, err ? err : "error");
         sqlite3_free(err);
         return false;
     }
@@ -56,7 +57,7 @@ static bool exec_sql(const char *sql) {
 
 static bool prepare(sqlite3_stmt **st, const char *sql) {
     if (sqlite3_prepare_v2(s_db, sql, -1, st, NULL) != SQLITE_OK) {
-        fprintf(stderr, "[scan_log] prepare failed: %s\n", sqlite3_errmsg(s_db));
+        SCANNER_LOG("[scan_log] prepare failed: %s\n", sqlite3_errmsg(s_db));
         return false;
     }
     return true;
@@ -68,7 +69,7 @@ bool scan_log_open(const char *path) {
     make_parent_dirs(path);
 
     if (sqlite3_open(path, &s_db) != SQLITE_OK) {
-        fprintf(stderr, "[scan_log] can't open %s: %s (check-ins won't be saved)\n", path,
+        SCANNER_LOG("[scan_log] can't open %s: %s (check-ins won't be saved)\n", path,
                 s_db ? sqlite3_errmsg(s_db) : "out of memory");
         sqlite3_close(s_db);
         s_db = NULL;
@@ -176,7 +177,7 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
     }
     if (ok) ok = exec_sql("COMMIT;");
     if (!ok) {
-        fprintf(stderr, "[scan_log] couldn't save \"%s\": %s\n", code, sqlite3_errmsg(s_db));
+        SCANNER_LOG("[scan_log] couldn't save \"%s\": %s\n", code, sqlite3_errmsg(s_db));
         exec_sql("ROLLBACK;");
     }
     return ok;
