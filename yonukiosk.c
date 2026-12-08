@@ -330,6 +330,9 @@ static void render_state(void) {
     fit_code_font();
 }
 
+static lv_obj_t * type_btn;               /* "Can't scan? Type the code" (see below) */
+static uint32_t type_key_color(void);
+
 static void yonukiosk_apply_display_config(void) {
     /* Always style the kiosk screen, even while the settings screen is in front */
     lv_obj_t * screen = main_screen ? main_screen : lv_screen_active();
@@ -344,6 +347,10 @@ static void yonukiosk_apply_display_config(void) {
     lv_obj_set_style_bg_color(cfg_btn, lv_color_hex(st->surface_color_hex), 0);
     lv_obj_set_style_text_color(cfg_btn, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_bg_color(card_code, lv_color_hex(st->surface_color_hex), 0);
+    if (type_btn) {
+        lv_obj_set_style_bg_color(type_btn, lv_color_hex(type_key_color()), 0);
+        lv_obj_set_style_text_color(type_btn, lv_color_hex(st->text_color_hex), 0);
+    }
     lv_obj_set_style_bg_color(hold_bar, lv_color_hex(st->text_color_hex), LV_PART_MAIN);
     lv_obj_set_style_bg_color(hold_bar, lv_color_hex(COLOR_OK), LV_PART_INDICATOR);
     render_state();
@@ -395,6 +402,258 @@ static void auto_clear_timer_cb(lv_timer_t * timer) {
         lv_timer_delete(clear_code_timer);
         clear_code_timer = NULL;
     }
+}
+
+/* ---- Typing a code by hand (for a code that can't be scanned) ----
+ * A button in the card opens a full-screen page with a code box and an
+ * on-screen keyboard: 0-9 and a-z only, square keys. Enter handles the code
+ * exactly like a scan. A real scan while it's open still works and closes it;
+ * it also closes by itself after 30 s untouched. */
+#define TYPE_MAX_LEN   48
+#define TYPE_IDLE_MS   30000
+static lv_obj_t * type_page = NULL;
+static lv_obj_t * type_lbl, * type_cursor, * type_enter, * type_box;
+static lv_timer_t * type_timer = NULL;
+static char type_buf[TYPE_MAX_LEN + 1];
+static int type_len = 0;
+static void show_scanned_code(const char * barcode_text);
+
+static uint32_t type_key_color(void) {
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    lv_color_t c = lv_color_mix(lv_color_hex(st->text_color_hex), lv_color_hex(st->surface_color_hex), 28);
+    return lv_color_to_u32(c) & 0xFFFFFF;
+}
+
+static void type_close(void) {
+    if (type_timer) { lv_timer_delete(type_timer); type_timer = NULL; }
+    if (type_page) { lv_obj_delete_async(type_page); type_page = NULL; }
+}
+
+/* Show the typed code; if it's too long for the box, show its end */
+static void type_refresh(void) {
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    if (type_len == 0) {
+        lv_label_set_text(type_lbl, "Code");
+        lv_obj_set_style_text_color(type_lbl, lv_color_hex(st->text_color_hex), 0);
+        lv_obj_set_style_text_opa(type_lbl, LV_OPA_50, 0);
+        lv_obj_move_to_index(type_cursor, 0);
+        lv_obj_add_state(type_enter, LV_STATE_DISABLED);
+        return;
+    }
+    lv_obj_set_style_text_opa(type_lbl, LV_OPA_COVER, 0);
+    lv_obj_move_to_index(type_cursor, -1);
+    lv_obj_remove_state(type_enter, LV_STATE_DISABLED);
+    lv_obj_update_layout(type_box);
+    int32_t max_w = lv_obj_get_content_width(type_box) - K(12);
+    const lv_font_t * f = lv_obj_get_style_text_font(type_lbl, 0);
+    int32_t ls = lv_obj_get_style_text_letter_space(type_lbl, 0);
+    const char * shown = type_buf;
+    char tmp[TYPE_MAX_LEN + 8];
+    for (int start = 0; start < type_len; start++) {
+        snprintf(tmp, sizeof(tmp), "%s%s", start ? "..." : "", type_buf + start);
+        lv_point_t sz;
+        lv_text_get_size(&sz, tmp, f, ls, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (sz.x <= max_w) { shown = tmp; break; }
+    }
+    lv_label_set_text(type_lbl, shown);
+}
+
+static void type_key_cb(lv_event_t * e) {
+    const char * k = (const char *)lv_event_get_user_data(e);
+    if (!type_page || !k) return;
+    if (strcmp(k, LV_SYMBOL_BACKSPACE) == 0) {
+        if (type_len > 0) type_buf[--type_len] = '\0';
+    } else if (strcmp(k, "Clear") == 0) {
+        type_len = 0;
+        type_buf[0] = '\0';
+    } else if (k[1] == '\0' && type_len < TYPE_MAX_LEN) {
+        type_buf[type_len++] = k[0];
+        type_buf[type_len] = '\0';
+    }
+    type_refresh();
+}
+
+static void type_enter_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    if (type_len == 0) return;
+    char code[TYPE_MAX_LEN + 1];
+    memcpy(code, type_buf, sizeof(code));
+    type_close();
+    show_scanned_code(code); /* same as a scan: check out / in, save, show */
+}
+
+static void type_cancel_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    type_close();
+}
+
+/* Close by itself when nobody touches it for a while */
+static void type_idle_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (type_page && lv_display_get_inactive_time(lv_display_get_default()) >= TYPE_IDLE_MS) type_close();
+}
+
+static void cursor_blink_exec(void * obj, int32_t v) {
+    lv_obj_set_style_opa((lv_obj_t *)obj, v > 50 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+}
+
+static lv_obj_t * type_key(lv_obj_t * parent, int32_t x, int32_t y, int32_t w, int32_t h, const char * txt,
+                           const lv_font_t * f, bool accent) {
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    lv_obj_t * b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_style_radius(b, K(10), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(accent ? st->accent_color_hex : type_key_color()), 0);
+    lv_obj_set_style_text_color(b, lv_color_hex(accent ? st->bg_color_hex : st->text_color_hex), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(accent ? st->text_color_hex : st->accent_color_hex), LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(b, lv_color_hex(st->bg_color_hex), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(b, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_set_style_text_opa(b, LV_OPA_50, LV_STATE_DISABLED);
+    if (accent) lv_obj_set_style_bg_color(b, lv_color_hex(type_key_color()), LV_STATE_DISABLED);
+    if (accent) lv_obj_set_style_text_color(b, lv_color_hex(st->text_color_hex), LV_STATE_DISABLED);
+    kiosk_set_clickable(b, true);
+    lv_obj_t * l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_font(l, f, 0);
+    lv_obj_center(l);
+    return b;
+}
+
+static void type_open(void) {
+    if (type_page) return;
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    lv_display_t * disp = lv_display_get_default();
+    int32_t w = lv_display_get_horizontal_resolution(disp), h = lv_display_get_vertical_resolution(disp);
+    bool short_scr = (float)h / ui_k < 400.0f;
+    int32_t m = short_scr ? K(8) : K(16);
+    type_len = 0;
+    type_buf[0] = '\0';
+
+    type_page = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(type_page);
+    lv_obj_set_size(type_page, w, h);
+    lv_obj_set_style_bg_opa(type_page, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(type_page, lv_color_hex(st->bg_color_hex), 0);
+    lv_obj_set_style_text_color(type_page, lv_color_hex(st->text_color_hex), 0);
+    kiosk_set_clickable(type_page, true); /* nothing under it can be tapped */
+    lv_obj_set_scrollable(type_page, false);
+
+    /* Top bar: [x Cancel]  Type the code */
+    int32_t bar_h = short_scr ? K(52) : K(68);
+    lv_obj_t * bar = lv_obj_create(type_page);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, w, bar_h);
+    lv_obj_set_style_pad_hor(bar, m, 0);
+    lv_obj_set_style_pad_column(bar, K(12), 0);
+    lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollable(bar, false);
+    lv_obj_t * cancel = lv_button_create(bar);
+    lv_obj_set_height(cancel, K(44));
+    lv_obj_set_style_pad_hor(cancel, K(14), 0);
+    lv_obj_set_style_radius(cancel, K(14), 0);
+    lv_obj_set_style_shadow_width(cancel, 0, 0);
+    lv_obj_set_style_bg_color(cancel, lv_color_hex(st->surface_color_hex), 0);
+    lv_obj_set_style_text_color(cancel, lv_color_hex(st->text_color_hex), 0);
+    lv_obj_set_ext_click_area(cancel, K(6));
+    lv_obj_add_event_cb(cancel, type_cancel_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t * cl = lv_label_create(cancel);
+    lv_label_set_text(cl, LV_SYMBOL_CLOSE "  Cancel");
+    lv_obj_set_style_text_font(cl, font_dp(16), 0);
+    lv_obj_center(cl);
+    lv_obj_t * col = lv_obj_create(bar);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(col, 1);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_t * t = lv_label_create(col);
+    lv_label_set_text(t, "Type the code");
+    lv_obj_set_style_text_font(t, font_dp(20), 0);
+    if (!short_scr) {
+        lv_obj_t * sub = lv_label_create(col);
+        lv_label_set_text(sub, "For a code that can't be scanned");
+        lv_obj_set_style_text_font(sub, font_dp(14), 0);
+        lv_obj_set_style_text_opa(sub, LV_OPA_60, 0);
+    }
+
+    /* Code box */
+    int32_t box_h = short_scr ? K(48) : K(72);
+    type_box = lv_obj_create(type_page);
+    lv_obj_remove_style_all(type_box);
+    lv_obj_set_size(type_box, w - 2 * m, box_h);
+    lv_obj_set_pos(type_box, m, bar_h);
+    lv_obj_set_style_bg_opa(type_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(type_box, lv_color_hex(st->surface_color_hex), 0);
+    lv_obj_set_style_border_color(type_box, lv_color_hex(st->accent_color_hex), 0);
+    lv_obj_set_style_border_width(type_box, K(2), 0);
+    lv_obj_set_style_radius(type_box, K(14), 0);
+    lv_obj_set_style_pad_hor(type_box, K(16), 0);
+    lv_obj_set_style_pad_column(type_box, K(2), 0);
+    lv_obj_set_flex_flow(type_box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(type_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollable(type_box, false);
+    type_lbl = lv_label_create(type_box);
+    lv_obj_set_style_text_font(type_lbl, font_dp(short_scr ? 24 : 32), 0);
+    lv_obj_set_style_text_letter_space(type_lbl, K(2), 0);
+    type_cursor = lv_obj_create(type_box);
+    lv_obj_remove_style_all(type_cursor);
+    lv_obj_set_size(type_cursor, LV_MAX(2, K(2)), lv_font_get_line_height(lv_obj_get_style_text_font(type_lbl, 0)));
+    lv_obj_set_style_bg_opa(type_cursor, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(type_cursor, lv_color_hex(st->accent_color_hex), 0);
+    {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, type_cursor);
+        lv_anim_set_values(&a, 0, 100);
+        lv_anim_set_duration(&a, 1000);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&a, cursor_blink_exec);
+        lv_anim_start(&a);
+    }
+
+    /* Keyboard: square keys, as big as fit (at most ~84 dp), centred at the bottom */
+    int32_t g = short_scr ? K(5) : K(8);
+    int32_t top = bar_h + box_h + m;
+    int32_t k = LV_MIN((w - 2 * m - 9 * g) / 10, (h - top - m - 4 * g) / 5);
+    k = LV_MIN(k, K(84));
+    lv_obj_t * kb = lv_obj_create(type_page);
+    lv_obj_remove_style_all(kb);
+    lv_obj_set_size(kb, 10 * k + 9 * g, 5 * k + 4 * g);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, -m);
+    lv_obj_set_scrollable(kb, false);
+    static const char * const ROWS[4][10] = {
+        { "1", "2", "3", "4", "5", "6", "7", "8", "9", "0" },
+        { "q", "w", "e", "r", "t", "y", "u", "i", "o", "p" },
+        { "a", "s", "d", "f", "g", "h", "j", "k", "l", NULL },
+        { "z", "x", "c", "v", "b", "n", "m", NULL },
+    };
+    const lv_font_t * kf = font_dp(short_scr ? 18 : 22);
+    int32_t step = k + g;
+    for (int r = 0; r < 4; r++) {
+        int32_t x0 = (r == 2) ? step / 2 : 0; /* a-l row half a key in, like a real keyboard */
+        for (int c = 0; c < 10 && ROWS[r][c]; c++) {
+            lv_obj_t * b = type_key(kb, x0 + c * step, r * step, k, k, ROWS[r][c], kf, false);
+            lv_obj_add_event_cb(b, type_key_cb, LV_EVENT_CLICKED, (void *)ROWS[r][c]);
+        }
+    }
+    lv_obj_t * bs = type_key(kb, 7 * step, 3 * step, 3 * k + 2 * g, k, LV_SYMBOL_BACKSPACE, kf, false);
+    lv_obj_add_event_cb(bs, type_key_cb, LV_EVENT_CLICKED, (void *)LV_SYMBOL_BACKSPACE);
+    lv_obj_add_event_cb(bs, type_key_cb, LV_EVENT_LONG_PRESSED_REPEAT, (void *)LV_SYMBOL_BACKSPACE);
+    lv_obj_t * clr = type_key(kb, 0, 4 * step, 3 * k + 2 * g, k, "Clear", kf, false);
+    lv_obj_add_event_cb(clr, type_key_cb, LV_EVENT_CLICKED, (void *)"Clear");
+    type_enter = type_key(kb, 3 * step, 4 * step, 7 * k + 6 * g, k, LV_SYMBOL_OK "  Enter", kf, true);
+    lv_obj_add_event_cb(type_enter, type_enter_cb, LV_EVENT_CLICKED, NULL);
+
+    type_refresh();
+    type_timer = lv_timer_create(type_idle_cb, 1000, NULL);
+}
+
+static void type_btn_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    type_open();
 }
 
 /* ---- Screen saver: drifting clock after a while with no scan or touch ---- */
@@ -491,7 +750,7 @@ static void saver_timer_cb(lv_timer_t * t) {
     LV_UNUSED(t);
     if (saver) { saver_update(); return; }
     const scanner_config_ctx_t * c = &scanner_cfg_ctx;
-    if (!c->screensaver_enabled || scanner_config_is_open()) return; /* not over Settings or the PIN pad */
+    if (!c->screensaver_enabled || scanner_config_is_open() || type_page) return; /* not over Settings, the PIN pad or typing */
     if (lv_display_get_inactive_time(lv_display_get_default()) >= c->screensaver_ms) saver_show();
 }
 
@@ -500,6 +759,7 @@ static void show_scanned_code(const char * barcode_text) {
     /* A scan counts as activity, and wakes the screen saver: the code is still processed */
     lv_display_trigger_activity(lv_display_get_default());
     saver_hide();
+    type_close(); /* a real scan while typing: the scan wins */
 
     /* A new code always replaces the one on screen straight away and restarts
      * the hold countdown */
@@ -1055,6 +1315,29 @@ static void kiosk_build_ui(void) {
     kiosk_set_ignore_layout(hold_bar, true);
     lv_obj_set_size(hold_bar, lv_pct(60), K(4));
     lv_obj_align(hold_bar, LV_ALIGN_BOTTOM_MID, 0, short_scr ? K(6) : K(12));
+
+    /* "Can't scan? Type the code": bottom of the card, above the hold bar. The
+     * card keeps room for it so a result never runs under it. */
+    {
+        int32_t bh = short_scr ? K(40) : K(48);
+        int32_t pad = short_scr ? K(16) : K(32);
+        lv_obj_set_style_pad_bottom(card_code, pad + bh, 0);
+        type_btn = lv_button_create(card_code);
+        kiosk_set_ignore_layout(type_btn, true);
+        lv_obj_set_height(type_btn, bh);
+        lv_obj_set_style_pad_hor(type_btn, K(20), 0);
+        lv_obj_set_style_radius(type_btn, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_shadow_width(type_btn, 0, 0);
+        lv_obj_set_ext_click_area(type_btn, K(6));
+        lv_obj_add_event_cb(type_btn, type_btn_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_t * tl = lv_label_create(type_btn);
+        lv_label_set_text(tl, LV_SYMBOL_KEYBOARD "  Can't scan? Type the code");
+        lv_obj_set_style_text_font(tl, font_dp(16), 0);
+        lv_obj_center(tl);
+        int32_t below = short_scr ? K(12) : K(24);              /* space under the button, for the hold bar */
+        lv_obj_align(type_btn, LV_ALIGN_BOTTOM_MID, 0, pad + bh - below);
+        lv_obj_align(hold_bar, LV_ALIGN_BOTTOM_MID, 0, bh + (short_scr ? K(6) : K(12))); /* same place as before */
+    }
     lv_bar_set_range(hold_bar, 0, 1000);
     lv_obj_set_style_bg_opa(hold_bar, LV_OPA_10, LV_PART_MAIN);
     kiosk_set_hidden(hold_bar, true);
