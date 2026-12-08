@@ -240,9 +240,9 @@ static void render_state(void) {
             const char * note = (repeat || r->saved) ? "" : "  (not saved)"; /* a repeat says ALREADY in the heading */
             if (shown == SCAN_ACTION_CHECK_IN) { /* back in stock: show how long it was out */
                 fmt_clock(r->in_ms, tin, sizeof(tin));
-                /* round the time out up to a whole second, so it never reads less than
-                 * the gap between the two times shown below (28.9 -> 34.1 reads 6s) */
-                fmt_duration((r->duration_ms + 999) / 1000 * 1000, dur, sizeof(dur));
+                /* the gap between the two whole-second times shown below, so it always
+                 * matches them: 14:11:13 -> 14:11:18 reads 5s, 14:11:28 -> 14:11:34 reads 6s */
+                fmt_duration((r->in_ms / 1000 - r->out_ms / 1000) * 1000, dur, sizeof(dur));
                 lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_DOWNLOAD "  ALREADY CHECKED IN"
                                                       : LV_SYMBOL_DOWNLOAD "  CHECKED IN");
                 lv_label_set_text_fmt(lbl_detail, "Out for %s", dur);
