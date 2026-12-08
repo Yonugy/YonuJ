@@ -394,8 +394,120 @@ static void auto_clear_timer_cb(lv_timer_t * timer) {
     }
 }
 
+/* ---- Screen saver: drifting clock after a while with no scan or touch ---- */
+static lv_obj_t * saver = NULL;
+static lv_obj_t * saver_box, * saver_time, * saver_date;
+static uint32_t saver_moved_tick = 0;
+
+static void saver_hide(void) {
+    if (!saver) return;
+    lv_obj_delete_async(saver);
+    saver = NULL;
+    lv_display_trigger_activity(lv_display_get_default()); /* restart the idle count */
+}
+
+/* A touch only wakes the screen: the saver takes the press, so nothing under it is tapped */
+static void saver_touch_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    saver_hide();
+}
+
+static void saver_update(void) {
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    static const char * const MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    static const char * const DAY[7] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    char t[16], d[40];
+    snprintf(t, sizeof(t), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    snprintf(d, sizeof(d), "%s, %02d %s %04d", DAY[lt.tm_wday % 7], lt.tm_mday, MON[lt.tm_mon % 12], lt.tm_year + 1900);
+    if (strcmp(lv_label_get_text(saver_time), t) != 0) lv_label_set_text(saver_time, t);
+    if (strcmp(lv_label_get_text(saver_date), d) != 0) lv_label_set_text(saver_date, d);
+
+    /* Move to a new random spot every minute so no pixels stay lit all day */
+    if (saver_moved_tick == 0 || lv_tick_elaps(saver_moved_tick) >= 60000) {
+        saver_moved_tick = lv_tick_get();
+        lv_obj_update_layout(saver);
+        int32_t free_w = lv_obj_get_width(saver) - lv_obj_get_width(saver_box);
+        int32_t free_h = lv_obj_get_height(saver) - lv_obj_get_height(saver_box);
+        lv_obj_set_pos(saver_box, free_w > 0 ? (int32_t)lv_rand(0, (uint32_t)free_w) : 0,
+                       free_h > 0 ? (int32_t)lv_rand(0, (uint32_t)free_h) : 0);
+    }
+}
+
+static void saver_show(void) {
+    if (saver) return;
+    lv_display_t * disp = lv_display_get_default();
+    saver = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(saver);
+    lv_obj_set_size(saver, lv_display_get_horizontal_resolution(disp), lv_display_get_vertical_resolution(disp));
+    lv_obj_set_style_bg_opa(saver, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(saver, lv_color_hex(0x000000), 0);
+    kiosk_set_clickable(saver, true);
+    lv_obj_add_event_cb(saver, saver_touch_cb, LV_EVENT_PRESSED, NULL);
+
+    saver_box = lv_obj_create(saver);
+    lv_obj_remove_style_all(saver_box);
+    lv_obj_set_size(saver_box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(saver_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(saver_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(saver_box, K(6), 0);
+    kiosk_set_clickable(saver_box, false);
+    uint32_t dim = 0x9CA3AF; /* soft grey: readable, not glaring */
+    saver_time = lv_label_create(saver_box);
+    lv_label_set_text(saver_time, "");
+    lv_obj_set_style_text_font(saver_time, font_dp(48), 0);
+    lv_obj_set_style_text_color(saver_time, lv_color_hex(dim), 0);
+    saver_date = lv_label_create(saver_box);
+    lv_label_set_text(saver_date, "");
+    lv_obj_set_style_text_font(saver_date, font_dp(18), 0);
+    lv_obj_set_style_text_color(saver_date, lv_color_hex(dim), 0);
+    lv_obj_t * hint = lv_label_create(saver_box);
+    lv_label_set_text(hint, "Scan or tap to wake");
+    lv_obj_set_style_text_font(hint, font_dp(14), 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x6B7280), 0);
+    lv_obj_set_style_margin_top(hint, K(10), 0);
+
+    /* Make the time big: about a quarter of the screen height (never wider than
+     * half the screen). Past the largest enabled font the label is zoomed, as the
+     * scanned code is; padding keeps the zoomed text inside the layout. */
+    lv_obj_update_layout(saver_box);
+    const lv_font_t * tf = lv_obj_get_style_text_font(saver_time, 0);
+    lv_point_t ts;
+    lv_text_get_size(&ts, "88:88", tf, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t sw = lv_display_get_horizontal_resolution(disp), sh = lv_display_get_vertical_resolution(disp);
+    if (ts.x > 0 && ts.y > 0) {
+        int32_t z = LV_MIN(sh / 4 * 256 / ts.y, sw / 2 * 256 / ts.x); /* 256 = 1x */
+        if (z > 256) {
+            if (z > 256 * 4) z = 256 * 4;
+            int32_t zw = ts.x * z / 256, zh = ts.y * z / 256;
+            lv_obj_set_width(saver_time, zw);
+            lv_obj_set_style_text_align(saver_time, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_pad_ver(saver_time, (zh - ts.y) / 2, 0);
+            lv_obj_set_style_transform_pivot_x(saver_time, lv_pct(50), 0);
+            lv_obj_set_style_transform_pivot_y(saver_time, lv_pct(50), 0);
+            lv_obj_set_style_transform_scale(saver_time, z, 0);
+        }
+    }
+
+    saver_moved_tick = 0;
+    saver_update();
+}
+
+static void saver_timer_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (saver) { saver_update(); return; }
+    const scanner_config_ctx_t * c = &scanner_cfg_ctx;
+    if (!c->screensaver_enabled || scanner_config_is_open()) return; /* not over Settings or the PIN pad */
+    if (lv_display_get_inactive_time(lv_display_get_default()) >= c->screensaver_ms) saver_show();
+}
+
 static void show_scanned_code(const char * barcode_text) {
     if (strlen(barcode_text) == 0) return;
+    /* A scan counts as activity, and wakes the screen saver: the code is still processed */
+    lv_display_trigger_activity(lv_display_get_default());
+    saver_hide();
 
     /* A new code always replaces the one on screen straight away and restarts
      * the hold countdown */
@@ -978,5 +1090,6 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     yonukiosk_apply_display_config();
     lv_timer_create(serial_poll_timer, 20, NULL);  /* every 20 ms: scans show without delay */
     lv_timer_create(link_monitor_timer, 1000, NULL);
-    lv_timer_create(clock_timer_cb, 250, NULL);    /* live clock: checked 4x a second so seconds tick on time */
+    lv_timer_create(clock_timer_cb, 250, NULL);
+    lv_timer_create(saver_timer_cb, 500, NULL);    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
 }

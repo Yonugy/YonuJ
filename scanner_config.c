@@ -181,6 +181,10 @@ static const char *const BAUD_NAMES[] = { "9600", "19200", "38400", "57600", "11
 static const uint8_t BAUD_VAL[] = { 0x06, 0x07, 0x08, 0x09, 0x0A };
 static const switch_setting_t SW_SETUPCODES = { "Setup barcodes", 0x00, 0xEC, 1, 0, FIELD(setup_codes_enabled), NULL };
 
+#define SAVER_OPT_COUNT 4
+static const char *const SAVER_MAP[] = { "1 min", "5 min", "10 min", "30 min", "" };
+static const uint32_t SAVER_MIN[SAVER_OPT_COUNT] = { 1, 5, 10, 30 };
+
 #define HOLD_OPT_COUNT 4
 static const char *const HOLD_MAP[] = { "2 s", "4 s", "8 s", "Keep", "" };
 static const uint32_t HOLD_MS[HOLD_OPT_COUNT] = { 2000, 4000, 8000, 0 };
@@ -1871,6 +1875,8 @@ static void apply_display_defaults(void) {
     s_ctx->ui_style.text_color_hex = t->text;
     s_ctx->ui_style.text_size_px = 0; /* Auto */
     s_ctx->result_hold_ms = 4000;
+    s_ctx->screensaver_enabled = true;
+    s_ctx->screensaver_ms = 5 * 60000u;
     notify_style_changed();
     build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0);
     toast_show(TOAST_OK, "Display settings restored");
@@ -1892,7 +1898,7 @@ static void factory_btn_cb(lv_event_t *e) {
 
 static void display_defaults_btn_cb(lv_event_t *e) {
     LV_UNUSED(e);
-    confirm_show("Restore display?", "Colours, text size and hold time go back to their defaults.",
+    confirm_show("Restore display?", "Colours, text size, hold time and screen saver go back to their defaults.",
                  "Restore", false, CONFIRM_DISPLAY_DEFAULTS, 0);
 }
 
@@ -1914,6 +1920,25 @@ static void text_size_cb(lv_event_t *e) {
     s_ctx->ui_style.text_size_px = SIZE_DP[id];
     refresh_display_widgets();
     notify_style_changed();
+}
+
+/* Screen saver (kiosk only, nothing is sent to the scanner) */
+static lv_obj_t *s_saver_seg;
+static void saver_switch_cb(lv_event_t *e) {
+    s_ctx->screensaver_enabled = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+    s_dirty = true;
+    if (s_saver_seg) {
+        if (s_ctx->screensaver_enabled) lv_obj_remove_state(s_saver_seg, LV_STATE_DISABLED);
+        else lv_obj_add_state(s_saver_seg, LV_STATE_DISABLED);
+    }
+    toast_show(TOAST_OK, s_ctx->screensaver_enabled ? "Screen saver on" : "Screen saver off");
+}
+static void saver_time_cb(lv_event_t *e) {
+    uint32_t id = lv_buttonmatrix_get_selected_button(lv_event_get_target_obj(e));
+    if (id >= SAVER_OPT_COUNT) return;
+    s_ctx->screensaver_ms = SAVER_MIN[id] * 60000u;
+    s_dirty = true;
+    toast_show(TOAST_OK, "Screen saver after %u min", (unsigned)SAVER_MIN[id]);
 }
 
 static void hold_cb(lv_event_t *e) {
@@ -2091,7 +2116,7 @@ static void build_display_page(lv_obj_t *tab) {
     lv_obj_set_width(s_disp_scroller, lv_pct(100));
     lv_obj_set_flex_grow(s_disp_scroller, 1);
     obj_set_scrollable(s_disp_scroller, true);
-    lv_obj_t *page = make_page(s_disp_scroller, 3);
+    lv_obj_t *page = make_page(s_disp_scroller, 4);
     lv_obj_t *card;
 
     /* Theme presets */
@@ -2163,6 +2188,19 @@ static void build_display_page(lv_obj_t *tab) {
         if (HOLD_MS[i] == s_ctx->result_hold_ms) hold_idx = i;
     }
     seg_create(card, HOLD_MAP, 1, hold_idx, hold_cb);
+
+    card = make_section(page, "SCREEN SAVER");
+    row = make_row(card, "Screen saver", "A drifting clock when nobody uses the kiosk. Scan or tap to wake.", false, NULL);
+    lv_obj_t *sw = make_switch_ud(row, s_ctx->screensaver_enabled, true, saver_switch_cb, NULL);
+    obj_set_clickable(row, true);                              /* tap the row to flip it */
+    lv_obj_add_event_cb(row, switch_row_click_cb, LV_EVENT_CLICKED, sw);
+    make_row(card, "Start after", "Time without a scan or touch", false, NULL);
+    uint32_t saver_idx = 1;
+    for (uint32_t i = 0; i < SAVER_OPT_COUNT; i++) {
+        if (SAVER_MIN[i] * 60000u == s_ctx->screensaver_ms) saver_idx = i;
+    }
+    s_saver_seg = seg_create(card, SAVER_MAP, 1, saver_idx, saver_time_cb);
+    if (!s_ctx->screensaver_enabled) lv_obj_add_state(s_saver_seg, LV_STATE_DISABLED);
 
     refresh_display_widgets();
 }
@@ -2407,6 +2445,7 @@ static void reset_widget_refs(void) {
     s_lbl_conn_sub = NULL;
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
     s_disp_scroller = NULL;
+    s_saver_seg = NULL;
     memset(s_swatch, 0, sizeof(s_swatch));
     memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
@@ -2901,6 +2940,8 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
     ctx->ui_style.text_color_hex = THEMES[0].text;
     ctx->ui_style.text_size_px = 0; /* Auto: as big as fits */
     ctx->result_hold_ms = 4000;
+    ctx->screensaver_enabled = true;
+    ctx->screensaver_ms = 5 * 60000u;
     ctx->settings_scale_pct = 100;
 
     scanner_config_load(ctx, SCANNER_CONFIG_FILE);
@@ -2947,7 +2988,7 @@ void scanner_config_open(scanner_config_ctx_t *ctx, lv_obj_t *parent_scr) {
 }
 
 bool scanner_config_is_open(void) {
-    return s_cfg_scr != NULL;
+    return s_cfg_scr != NULL || s_pin != NULL; /* settings screen or its PIN pad */
 }
 
 void scanner_config_notify_scan(const char *barcode) {
@@ -3062,6 +3103,10 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     int size_idx = 1;
     for (int i = 0; i < SCALE_OPT_COUNT; i++) if (SCALE_PCT[i] == ctx->settings_scale_pct) size_idx = i;
     json_object_object_add(di, "interface_size", json_object_new_string(J_SIZE[size_idx]));
+    json_object *ss = json_object_new_object();
+    json_object_object_add(ss, "enabled", json_object_new_boolean(ctx->screensaver_enabled));
+    json_object_object_add(ss, "wait_min", json_object_new_int((int)(ctx->screensaver_ms / 60000u)));
+    json_object_object_add(di, "screen_saver", ss);
     json_object_object_add(root, "display", di);
 
     if (ctx->pin_hash[0]) { /* only once a PIN was set; otherwise the default 000000 applies */
@@ -3180,6 +3225,9 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
     else if (j_int(di, "text_size", 8, 120, &i)) ctx->ui_style.text_size_px = (uint8_t)i;
     if (j_int(di, "result_hold_ms", 0, 600000, &i)) ctx->result_hold_ms = (uint32_t)i;
     if ((i = j_index(J_SIZE, SCALE_OPT_COUNT, j_str(di, "interface_size"))) >= 0) ctx->settings_scale_pct = SCALE_PCT[i];
+    json_object *ss = j_get(di, "screen_saver");
+    j_bool(ss, "enabled", &ctx->screensaver_enabled);
+    if (j_int(ss, "wait_min", 1, 240, &i)) ctx->screensaver_ms = (uint32_t)i * 60000u;
 
     const char *ph = j_str(j_get(root, "security"), "pin_sha256");
     if (ph && strlen(ph) == 64 && strspn(ph, "0123456789abcdef") == 64) snprintf(ctx->pin_hash, sizeof(ctx->pin_hash), "%s", ph);

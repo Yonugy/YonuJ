@@ -132,6 +132,8 @@ typedef struct scanner_config_ctx_s {
     /* Kiosk settings */
     scanner_ui_style_t ui_style;
     uint32_t           result_hold_ms;            /* 0 = keep the result until the next scan */
+    bool               screensaver_enabled;       /* show a drifting clock after a while idle */
+    uint32_t           screensaver_ms;            /* idle time before it starts */
 
     /* Settings screen sizing */
     float   ui_scale;             /* 0 = automatic from resolution; or a fixed scale, e.g. 2.0f */
