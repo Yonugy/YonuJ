@@ -27,8 +27,8 @@ static lv_obj_t * lbl_status;
 static lv_obj_t * card_code;
 static lv_obj_t * lbl_code;
 static lv_obj_t * lbl_hint;       /* line under the code: instructions or read time */
-static lv_obj_t * lbl_caption;    /* small heading above the code: READY / CHECKED IN / CHECKED OUT */
-static lv_obj_t * lbl_detail;     /* check-out: how long the item was checked in */
+static lv_obj_t * lbl_caption;    /* small heading above the code: READY / CHECKED OUT / CHECKED IN */
+static lv_obj_t * lbl_detail;     /* check-in: how long the item was out */
 static scan_result_t last_result; /* what the last scan did (check in / out) */
 static bool detail_visible = false;
 static lv_obj_t * status_led;
@@ -56,7 +56,7 @@ static lv_timer_t * scan_timeout_timer = NULL;
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
 #define COLOR_ERR  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xDC2626 : 0xF38BA8)
-#define COLOR_OUT  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xB45309 : 0xFAB387) /* check-out */
+#define COLOR_OUT  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xB45309 : 0xFAB387) /* checked out */
 
 /* LVGL 9.6 replaced lv_obj_add_flag()/lv_obj_remove_flag() with per-flag setters */
 #if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
@@ -193,7 +193,7 @@ static void render_state(void) {
         case KIOSK_SCANNED: {
             const scan_result_t * r = &last_result;
             char tin[16], tout[16], dur[48];
-            fmt_clock(r->in_ms, tin, sizeof(tin));
+            fmt_clock(r->out_ms, tout, sizeof(tout));
             lv_label_set_text(lbl_code, last_code);
             code_opa = LV_OPA_COVER;
             /* A repeat (scanned again too soon) shows the same times as the scan
@@ -201,21 +201,21 @@ static void render_state(void) {
             bool repeat = (r->action == SCAN_ACTION_REPEAT);
             scan_action_t shown = repeat ? r->repeat_of : r->action;
             const char * note = repeat ? "  (scanned again, not counted)" : r->saved ? "" : "  (not saved)";
-            if (shown == SCAN_ACTION_CHECK_OUT) {
-                fmt_clock(r->out_ms, tout, sizeof(tout));
+            if (shown == SCAN_ACTION_CHECK_IN) { /* back in stock: show how long it was out */
+                fmt_clock(r->in_ms, tin, sizeof(tin));
                 fmt_duration(r->duration_ms, dur, sizeof(dur));
-                lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_UPLOAD "  ALREADY CHECKED OUT"
-                                                      : LV_SYMBOL_UPLOAD "  CHECKED OUT");
-                lv_label_set_text_fmt(lbl_detail, "Duration %s", dur);
-                lv_label_set_text_fmt(lbl_hint, "In %s  ->  Out %s%s", tin, tout, note);
-                lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_OUT), 0);
-                show_detail = true;
-                caption_hex = border_hex = COLOR_OUT;
-            } else {
                 lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_DOWNLOAD "  ALREADY CHECKED IN"
                                                       : LV_SYMBOL_DOWNLOAD "  CHECKED IN");
-                lv_label_set_text_fmt(lbl_hint, "In at %s%s", tin, note);
+                lv_label_set_text_fmt(lbl_detail, "Out for %s", dur);
+                lv_label_set_text_fmt(lbl_hint, "Out %s  ->  In %s%s", tout, tin, note);
+                lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_OK), 0);
+                show_detail = true;
                 caption_hex = border_hex = COLOR_OK;
+            } else {                             /* leaving */
+                lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_UPLOAD "  ALREADY CHECKED OUT"
+                                                      : LV_SYMBOL_UPLOAD "  CHECKED OUT");
+                lv_label_set_text_fmt(lbl_hint, "Out at %s%s", tout, note);
+                caption_hex = border_hex = COLOR_OUT;
             }
             break;
         }

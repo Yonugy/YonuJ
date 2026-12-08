@@ -2080,7 +2080,7 @@ static void build_display_page(lv_obj_t *tab) {
     lv_obj_set_flex_align(s_preview_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(s_preview_card, SC(4), 0);
     s_preview_hint = lv_label_create(s_preview_card);
-    lv_label_set_text(s_preview_hint, "CHECKED IN");
+    lv_label_set_text(s_preview_hint, "CHECKED OUT");
     lv_obj_set_style_text_letter_space(s_preview_hint, 1, 0);
     s_preview_code = lv_label_create(s_preview_card);
     lv_label_set_text(s_preview_code, "4006381333931");

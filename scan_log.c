@@ -19,12 +19,12 @@ static sqlite3_stmt *s_scan = NULL;        /* raw scan log */
 /* Last scan, for the repeat guard */
 static char s_last_code[128];
 static long long s_last_ms = 0;
-static scan_action_t s_last_action = SCAN_ACTION_CHECK_IN;
+static scan_action_t s_last_action = SCAN_ACTION_CHECK_OUT;
 static scan_result_t s_last_result;       /* times of the last counted scan, shown again on a repeat */
 
 /* Used only when the database can't be opened: open visits kept in memory */
 #define MEM_MAX 256
-static struct { char code[64]; long long in_ms; } s_mem[MEM_MAX];
+static struct { char code[64]; long long out_ms; } s_mem[MEM_MAX]; /* items checked out */
 static int s_mem_n = 0;
 
 /* Create the folder the database goes in (like mkdir -p) */
@@ -82,27 +82,28 @@ bool scan_log_open(const char *path) {
     exec_sql("PRAGMA synchronous=NORMAL;");
 
     /* Times are stored only as ms since 1970 (UTC) */
-    bool ok = exec_sql("CREATE TABLE IF NOT EXISTS scans ("
+    /* "transaction" is a reserved word in SQL, so the table name is always quoted */
+    bool ok = exec_sql("CREATE TABLE IF NOT EXISTS scan ("
                        " id         INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code       TEXT    NOT NULL,"
                        " unix_ms    INTEGER NOT NULL,"
                        " action     TEXT);") &&
-              exec_sql("CREATE INDEX IF NOT EXISTS scans_by_time ON scans(unix_ms);") &&
-              exec_sql("CREATE TABLE IF NOT EXISTS checkins ("
+              exec_sql("CREATE INDEX IF NOT EXISTS scan_by_time ON scan(unix_ms);") &&
+              exec_sql("CREATE TABLE IF NOT EXISTS \"transaction\" ("
                        " id           INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code         TEXT    NOT NULL,"
-                       " check_in_ms  INTEGER NOT NULL,"
-                       " check_out_ms INTEGER,"
+                       " check_out_ms INTEGER NOT NULL,"
+                       " check_in_ms  INTEGER,"
                        " duration_s   INTEGER);") &&
-              /* fast lookup of the open visit for a code */
-              exec_sql("CREATE INDEX IF NOT EXISTS checkins_open ON checkins(code) WHERE check_out_ms IS NULL;");
+              /* fast lookup of the item that is out for a code */
+              exec_sql("CREATE INDEX IF NOT EXISTS transaction_open ON \"transaction\"(code) WHERE check_in_ms IS NULL;");
 
     ok = ok &&
-         prepare(&s_find_open, "SELECT id, check_in_ms FROM checkins WHERE code = ? AND check_out_ms IS NULL"
+         prepare(&s_find_open, "SELECT id, check_out_ms FROM \"transaction\" WHERE code = ? AND check_in_ms IS NULL"
                                " ORDER BY id DESC LIMIT 1;") &&
-         prepare(&s_check_in, "INSERT INTO checkins (code, check_in_ms) VALUES (?, ?);") &&
-         prepare(&s_check_out, "UPDATE checkins SET check_out_ms = ?, duration_s = ? WHERE id = ?;") &&
-         prepare(&s_scan, "INSERT INTO scans (code, unix_ms, action) VALUES (?, ?, ?);");
+         prepare(&s_check_out, "INSERT INTO \"transaction\" (code, check_out_ms) VALUES (?, ?);") &&
+         prepare(&s_check_in, "UPDATE \"transaction\" SET check_in_ms = ?, duration_s = ? WHERE id = ?;") &&
+         prepare(&s_scan, "INSERT INTO scan (code, unix_ms, action) VALUES (?, ?, ?);");
     if (!ok) {
         scan_log_close();
         return false;
@@ -121,21 +122,21 @@ static const char *action_text(scan_action_t a) {
     return a == SCAN_ACTION_CHECK_IN ? "IN" : "OUT";
 }
 
-/* No database: keep open visits in memory so check-in/out still works */
+/* No database: keep checked-out items in memory so check-out/in still works */
 static void record_in_memory(const char *code, long long ms, scan_result_t *r) {
     for (int i = 0; i < s_mem_n; i++) {
         if (strcmp(s_mem[i].code, code) != 0) continue;
-        r->action = SCAN_ACTION_CHECK_OUT;
-        r->in_ms = s_mem[i].in_ms;
-        r->out_ms = ms;
+        r->action = SCAN_ACTION_CHECK_IN;   /* it was out: it's back */
+        r->out_ms = s_mem[i].out_ms;
+        r->in_ms = ms;
         s_mem[i] = s_mem[--s_mem_n];
         return;
     }
     if (s_mem_n == MEM_MAX) s_mem_n--; /* full: drop the newest to make room */
     snprintf(s_mem[s_mem_n].code, sizeof(s_mem[s_mem_n].code), "%s", code);
-    s_mem[s_mem_n++].in_ms = ms;
-    r->action = SCAN_ACTION_CHECK_IN;
-    r->in_ms = ms;
+    s_mem[s_mem_n++].out_ms = ms;
+    r->action = SCAN_ACTION_CHECK_OUT;
+    r->out_ms = ms;
 }
 
 static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
@@ -145,23 +146,23 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
     sqlite3_reset(s_find_open);
     sqlite3_bind_text(s_find_open, 1, code, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(s_find_open);
-    if (rc == SQLITE_ROW) { /* checked in: check out */
+    if (rc == SQLITE_ROW) { /* it's out: check it back in */
         long long id = sqlite3_column_int64(s_find_open, 0);
-        r->action = SCAN_ACTION_CHECK_OUT;
-        r->in_ms = sqlite3_column_int64(s_find_open, 1);
-        r->out_ms = ms;
-        sqlite3_reset(s_check_out);
-        sqlite3_bind_int64(s_check_out, 1, ms);
-        sqlite3_bind_int64(s_check_out, 2, (ms - r->in_ms) / 1000);
-        sqlite3_bind_int64(s_check_out, 3, id);
-        ok = sqlite3_step(s_check_out) == SQLITE_DONE;
-    } else if (rc == SQLITE_DONE) { /* not checked in: check in */
         r->action = SCAN_ACTION_CHECK_IN;
+        r->out_ms = sqlite3_column_int64(s_find_open, 1);
         r->in_ms = ms;
         sqlite3_reset(s_check_in);
-        sqlite3_bind_text(s_check_in, 1, code, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(s_check_in, 2, ms);
+        sqlite3_bind_int64(s_check_in, 1, ms);
+        sqlite3_bind_int64(s_check_in, 2, (ms - r->out_ms) / 1000);
+        sqlite3_bind_int64(s_check_in, 3, id);
         ok = sqlite3_step(s_check_in) == SQLITE_DONE;
+    } else if (rc == SQLITE_DONE) { /* in stock: check it out */
+        r->action = SCAN_ACTION_CHECK_OUT;
+        r->out_ms = ms;
+        sqlite3_reset(s_check_out);
+        sqlite3_bind_text(s_check_out, 1, code, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(s_check_out, 2, ms);
+        ok = sqlite3_step(s_check_out) == SQLITE_DONE;
     } else {
         ok = false;
     }
@@ -203,7 +204,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
         record_in_memory(code, ms, &r);
         r.saved = false;
     }
-    if (r.action == SCAN_ACTION_CHECK_OUT) r.duration_ms = r.out_ms - r.in_ms;
+    if (r.action == SCAN_ACTION_CHECK_IN) r.duration_ms = r.in_ms - r.out_ms; /* how long it was out */
 
     snprintf(s_last_code, sizeof(s_last_code), "%s", code);
     s_last_ms = ms;
