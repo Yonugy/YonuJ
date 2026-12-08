@@ -366,6 +366,7 @@ static const char *const COLOR_HINTS[COLOR_TARGET_COUNT] = {
 
 typedef enum {
     CONFIRM_FACTORY_RESET = 0,
+    CONFIRM_BAUD,
     CONFIRM_DISPLAY_DEFAULTS
 } confirm_action_t;
 
@@ -1199,6 +1200,7 @@ static void confirm_btn_cb(lv_event_t *e) {
     if (!ok) return;
     switch (action) {
         case CONFIRM_FACTORY_RESET:    apply_factory_reset(); break;
+        case CONFIRM_BAUD:             apply_baud((scanner_baud_rate_t)s_confirm_arg); break;
         case CONFIRM_DISPLAY_DEFAULTS: apply_display_defaults(); break;
     }
 }
@@ -1760,7 +1762,14 @@ static void baud_dlg_btn_cb(lv_event_t *e) {
     bool change = (bool)(intptr_t)lv_event_get_user_data(e);
     int sel = s_baud_sel;
     baud_dlg_close();
-    if (change && sel != (int)s_ctx->baud_rate) apply_baud((scanner_baud_rate_t)sel);
+    if (!change || sel == (int)s_ctx->baud_rate) return;
+    /* A wrong speed loses the scanner, so ask once more before sending it */
+    char msg[220];
+    snprintf(msg, sizeof(msg),
+             "The scanner and this kiosk will both switch from %s to %s baud. "
+             "If the scanner can't use this speed, the connection will be lost until you switch back.",
+             BAUD_NAMES[s_ctx->baud_rate], BAUD_NAMES[sel]);
+    confirm_show("Change baud rate?", msg, "Change", false, CONFIRM_BAUD, sel);
 }
 
 static void baud_cb(lv_event_t *e) {

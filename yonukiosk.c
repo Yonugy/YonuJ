@@ -58,7 +58,8 @@ static lv_timer_t * scan_timeout_timer = NULL;
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
 #define COLOR_ERR  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xDC2626 : 0xF38BA8)
-#define COLOR_OUT  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xB45309 : 0xFAB387) /* checked out */
+#define COLOR_OUT  COLOR_OK                                                                 /* checked out: green */
+#define COLOR_IN   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xB45309 : 0xFAB387) /* checked in: orange */
 
 /* LVGL 9.6 replaced lv_obj_add_flag()/lv_obj_remove_flag() with per-flag setters */
 #if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
@@ -243,9 +244,9 @@ static void render_state(void) {
                                                       : LV_SYMBOL_DOWNLOAD "  CHECKED IN");
                 lv_label_set_text_fmt(lbl_detail, "Out for %s", dur);
                 lv_label_set_text_fmt(lbl_hint, "Out %s  ->  In %s%s", tout, tin, note);
-                lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_OK), 0);
+                lv_obj_set_style_text_color(lbl_detail, lv_color_hex(COLOR_IN), 0);
                 show_detail = true;
-                caption_hex = border_hex = COLOR_OK;
+                caption_hex = border_hex = COLOR_IN;
             } else {                             /* leaving */
                 lv_label_set_text(lbl_caption, repeat ? LV_SYMBOL_UPLOAD "  ALREADY CHECKED OUT"
                                                       : LV_SYMBOL_UPLOAD "  CHECKED OUT");
@@ -288,6 +289,7 @@ static void render_state(void) {
     }
     lv_obj_set_style_text_color(lbl_caption, lv_color_hex(caption_hex), 0);
     lv_obj_set_style_border_color(card_code, lv_color_hex(border_hex), 0);
+    if (hold_bar) lv_obj_set_style_bg_color(hold_bar, lv_color_hex(border_hex), LV_PART_INDICATOR); /* bar matches the card */
     lv_obj_set_style_text_color(lbl_code, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_text_opa(lbl_code, code_opa, 0);
     lv_obj_set_style_text_color(lbl_hint, lv_color_hex(st->text_color_hex), 0);
