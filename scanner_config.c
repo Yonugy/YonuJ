@@ -2183,7 +2183,6 @@ static void build_scan_page(lv_obj_t *page) {
     after_interval();
 
     card = make_section(page, "BARCODE TYPES");
-    desc_label(card, "Turn off types you don't use. Fewer types means fewer wrong reads.");
     switch_setting_row(card, &SW_1D, "EAN, UPC, Code 128, Code 39 and others");
     switch_setting_row(card, &SW_QR, "Phones, tickets, payment codes");
     switch_setting_row(card, &SW_DM, "Small square codes on parts and labels");
