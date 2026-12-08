@@ -1321,7 +1321,8 @@ static void kiosk_build_ui(void) {
     {
         int32_t bh = short_scr ? K(40) : K(48);
         int32_t pad = short_scr ? K(16) : K(32);
-        lv_obj_set_style_pad_bottom(card_code, pad + bh, 0);
+        int32_t lift = short_scr ? K(8) : K(12);                /* raise the button a little off the card edge */
+        lv_obj_set_style_pad_bottom(card_code, pad + bh + lift, 0);
         type_btn = lv_button_create(card_code);
         kiosk_set_ignore_layout(type_btn, true);
         lv_obj_set_height(type_btn, bh);
@@ -1335,7 +1336,7 @@ static void kiosk_build_ui(void) {
         lv_obj_set_style_text_font(tl, font_dp(16), 0);
         lv_obj_center(tl);
         int32_t below = short_scr ? K(12) : K(24);              /* space under the button, for the hold bar */
-        lv_obj_align(type_btn, LV_ALIGN_BOTTOM_MID, 0, pad + bh - below);
+        lv_obj_align(type_btn, LV_ALIGN_BOTTOM_MID, 0, pad + bh - below - lift);
         lv_obj_align(hold_bar, LV_ALIGN_BOTTOM_MID, 0, bh + (short_scr ? K(6) : K(12))); /* same place as before */
     }
     lv_bar_set_range(hold_bar, 0, 1000);
