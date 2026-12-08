@@ -174,13 +174,13 @@ static void fmt_clock(long long ms, char * out, size_t n) {
              lt.tm_hour, lt.tm_min, lt.tm_sec);
 }
 
-/* "45s", "12m 05s", "2h 15m 03s", "3d 4h 12m" */
+/* "45s", "12m 05s", "2h 15m", "3d 4h 12m" (no seconds from 1 hour up) */
 static void fmt_duration(long long ms, char * out, size_t n) {
     long long s = ms / 1000;
     if (s < 0) s = 0;
     long long d = s / 86400, h = (s / 3600) % 24, m = (s / 60) % 60, sec = s % 60;
     if (d > 0) snprintf(out, n, "%lldd %lldh %02lldm", d, h, m);
-    else if (h > 0) snprintf(out, n, "%lldh %02lldm %02llds", h, m, sec);
+    else if (h > 0) snprintf(out, n, "%lldh %02lldm", h, m);
     else if (m > 0) snprintf(out, n, "%lldm %02llds", m, sec);
     else snprintf(out, n, "%llds", sec);
 }
