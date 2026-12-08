@@ -217,7 +217,7 @@ bool scanner_config_stop_decode(scanner_config_ctx_t *ctx);
 /* Scan timeout in ms for the current setting (0 = never) */
 uint32_t scanner_config_scan_timeout_ms(const scanner_config_ctx_t *ctx);
 
-/* State of the last "read settings" request, e.g. to show a spinner while checking */
+/* State of the last check, e.g. to show a spinner while checking */
 typedef enum {
     SCANNER_SYNC_IDLE = 0,
     SCANNER_SYNC_WAITING,       /* request sent, waiting for the answer (up to 2 s) */
@@ -226,9 +226,10 @@ typedef enum {
 } scanner_sync_t;
 scanner_sync_t scanner_config_sync_state(void);
 
-/* Ask the scanner for its current settings (also done by scanner_config_init()
- * and when the settings screen opens). */
-bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx);
+/* Check that the scanner uses this app's settings, and send back any that differ
+ * (e.g. changed with another device or a setup barcode). Also done when the
+ * scanner connects and when Settings opens. The app's settings always win. */
+bool scanner_config_check_scanner(scanner_config_ctx_t *ctx);
 
 /* Print request/reply bytes to stderr, to check the exchange on real hardware */
 #ifndef SCANNER_CONFIG_LOG_SYNC

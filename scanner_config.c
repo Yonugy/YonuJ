@@ -680,7 +680,12 @@ size_t scanner_ssi_build_param(uint8_t prefix, uint8_t param, uint8_t value, uin
 
 
 /* =========================================================================
- *  Reading the scanner's current settings (SSI PARAM_REQUEST / reply)
+ *  Keeping the scanner on this app's settings
+ *  The app's settings always win. A check asks the scanner for its values
+ *  (SSI PARAM_REQUEST), then sends only the ones that differ. It runs when the
+ *  scanner connects, when Settings opens, when a status chip is tapped and
+ *  every few minutes (from the kiosk). A scanner that never answers a read
+ *  gets every setting sent once, when it connects.
  * ========================================================================= */
 static const seg_setting_t *const ALL_SEGS[] = {
     &SET_MODE, &SET_INTERVAL, &SET_TIMEOUT, &SET_BREAK, &SET_SENS, &SET_STABLE, &SET_LIGHTING, &SET_AIMER
@@ -713,7 +718,15 @@ static size_t s_rx_acc_len = 0;
 static uint32_t s_rx_acc_tick = 0;
 
 static void update_conn_labels(void);
-static void field_set(size_t off, size_t size, int v);
+
+/* Values the scanner reported in the current check, by [prefix page][param]; -1 = not reported */
+static int16_t s_rep[5][256];
+static bool s_check_on_connect = false;    /* this check started because the scanner (re)connected */
+static bool s_collecting = false;          /* a check is gathering the scanner's values (several frames) */
+static int s_push_list[32];                /* settings (index into the wanted list) still to send */
+static int s_push_n = 0, s_push_i = 0, s_push_sent = 0;
+static lv_timer_t *s_push_timer = NULL;
+static int rep_page(uint8_t prefix) { return prefix == 0 ? 0 : (prefix >= 0xF0 && prefix <= 0xF3) ? prefix - 0xF0 + 1 : -1; }
 
 static void log_bytes(const char *what, const uint8_t *b, size_t n) {
 #if SCANNER_CONFIG_LOG_SYNC
@@ -733,48 +746,85 @@ static bool ssi_checksum_ok(const uint8_t *f, size_t n) {
     return f[n - 2] == (uint8_t)(chk >> 8) && f[n - 1] == (uint8_t)(chk & 0xFF);
 }
 
-/* Store one value reported by the scanner. Returns true if it was understood. */
-static bool sync_apply(scanner_config_ctx_t *ctx, uint8_t prefix, uint8_t param, uint8_t value) {
-    scanner_config_ctx_t *saved = s_ctx;
-    s_ctx = ctx; /* field_set() works on s_ctx */
-    bool used = false;
-    for (int i = 0; i < ARRAY_LEN(ALL_SEGS) && !used; i++) {
-        const seg_setting_t *st = ALL_SEGS[i];
-        for (int o = 0; o < st->count; o++) {
-            uint8_t pf = st->prefixes ? st->prefixes[o] : st->prefix;
-            uint8_t pm = st->params ? st->params[o] : st->param;
-            if (pf != prefix || pm != param) continue;
-            if (st->store_value) { field_set(st->field_off, st->field_size, value); used = true; break; }
-            if (st->values[o] == value) { field_set(st->field_off, st->field_size, o); used = true; break; }
-        }
-    }
-    for (int i = 0; i < ARRAY_LEN(ALL_SWITCHES) && !used; i++) {
-        const switch_setting_t *sw = ALL_SWITCHES[i];
-        if (sw->prefix != prefix || sw->param != param) continue;
-        if (value == sw->on_value) { field_set(sw->field_off, sw->field_size, 1); used = true; }
-        else if (value == sw->off_value) { field_set(sw->field_off, sw->field_size, 0); used = true; }
-    }
-    if (!used && prefix == 0 && param == 0x8C && value <= 2) { ctx->buzzer_level = (uint8_t)(3 - value); used = true; }
-    if (!used && prefix == 0 && param == 0x9C) {
-        for (int b = 0; b < SCANNER_BAUD_COUNT; b++) {
-            if (BAUD_VAL[b] == value) { ctx->baud_rate = (scanner_baud_rate_t)b; used = true; }
-        }
-    }
-    s_ctx = saved;
-    return used;
+/* One setting as the scanner should have it */
+typedef struct { uint8_t prefix, param, value; const char *title; } wanted_t;
+
+static int field_get_in(const scanner_config_ctx_t *ctx, size_t off, size_t size) {
+    const uint8_t *p = (const uint8_t *)ctx + off;
+    if (size == 1) return *p;
+    if (size == sizeof(int)) { int v; memcpy(&v, p, sizeof(v)); return v; }
+    return 0;
 }
 
-static void sync_refresh_cb(lv_timer_t *t) {
+/* Every scanner setting the app controls, with the value the app wants */
+static int build_wanted(const scanner_config_ctx_t *ctx, wanted_t *w, int cap) {
+    int n = 0;
+    for (int i = 0; i < ARRAY_LEN(ALL_SEGS) && n < cap; i++) {
+        const seg_setting_t *st = ALL_SEGS[i];
+        int v = field_get_in(ctx, st->field_off, st->field_size);
+        int o = 0;
+        if (st->store_value) { /* nearest option (the stored value is the byte itself) */
+            for (int k = 1; k < st->count; k++) if (abs(st->values[k] - v) < abs(st->values[o] - v)) o = k;
+        } else if (v >= 0 && v < st->count) {
+            o = v;
+        }
+        w[n++] = (wanted_t){ st->prefixes ? st->prefixes[o] : st->prefix, st->params ? st->params[o] : st->param,
+                             st->values[o], st->title };
+    }
+    for (int i = 0; i < ARRAY_LEN(ALL_SWITCHES) && n < cap; i++) {
+        const switch_setting_t *sw = ALL_SWITCHES[i];
+        bool on = field_get_in(ctx, sw->field_off, sw->field_size) != 0;
+        w[n++] = (wanted_t){ sw->prefix, sw->param, on ? sw->on_value : sw->off_value, sw->title };
+    }
+    if (n < cap) {
+        uint8_t lvl = (ctx->buzzer_level >= 1 && ctx->buzzer_level <= 3) ? ctx->buzzer_level : 3;
+        w[n++] = (wanted_t){ 0x00, 0x8C, BEEP_VAL[lvl - 1], "Beep volume" };
+    }
+    if (n < cap && ctx->baud_rate < SCANNER_BAUD_COUNT) w[n++] = (wanted_t){ 0x00, 0x9C, BAUD_VAL[ctx->baud_rate], "Baud rate" };
+    return n;
+}
+
+/* Send the queued settings one at a time, without blocking the screen */
+static void push_tick(lv_timer_t *t) {
     LV_UNUSED(t);
-    s_sync_refresh = NULL;
-    if (!s_cfg_scr) return;
-    if (s_picker || s_confirm || s_pin) { /* don't redraw under an open dialog: try again shortly */
-        s_sync_refresh = lv_timer_create(sync_refresh_cb, 500, NULL);
-        lv_timer_set_repeat_count(s_sync_refresh, 1);
+    if (!s_ctx || s_ctx->serial_fd < 0 || s_push_i >= s_push_n) {
+        lv_timer_delete(s_push_timer);
+        s_push_timer = NULL;
+        if (s_push_sent > 0) {
+            fprintf(stderr, "[scanner] %d setting%s put back to this app's values\n", s_push_sent, s_push_sent == 1 ? "" : "s");
+            if (s_cfg_scr) toast_show(TOAST_OK, "Scanner set back to these settings (%d changed)", s_push_sent);
+        }
         return;
     }
-    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0);
-    toast_show(TOAST_OK, "Showing the scanner's current settings");
+    wanted_t w[32];
+    build_wanted(s_ctx, w, 32); /* the current values, in case one was changed meanwhile */
+    const wanted_t *it = &w[s_push_list[s_push_i++]];
+    uint8_t frame[12];
+    size_t n = scanner_ssi_build_param(it->prefix, it->param, it->value, frame, sizeof(frame));
+#if SCANNER_CONFIG_LOG_SYNC
+    fprintf(stderr, "[scanner] set back: %s\n", it->title);
+#endif
+    if (scanner_send_raw_cmd(s_ctx, frame, n, it->title)) s_push_sent++;
+}
+
+/* Queue the settings that differ from what the scanner reported (or all of them) */
+static void push_differences(bool all) {
+    wanted_t w[32];
+    int n = build_wanted(s_ctx, w, 32);
+    s_push_n = s_push_i = s_push_sent = 0;
+    for (int i = 0; i < n; i++) {
+        int pg = rep_page(w[i].prefix);
+        if (all || pg < 0 || s_rep[pg][w[i].param] != (int16_t)w[i].value) s_push_list[s_push_n++] = i;
+    }
+    if (s_push_n == 0) return;
+    if (!s_push_timer) s_push_timer = lv_timer_create(push_tick, 80, NULL);
+}
+
+static void sync_settle_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    s_sync_refresh = NULL;
+    s_collecting = false;
+    push_differences(false);
 }
 
 /* One complete, checksum-valid frame from the scanner */
@@ -783,7 +833,7 @@ static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) 
     if (op == 0xC6 || op == 0xD0) s_ever_replied = true; /* it answers: the silence check can be used */
     if (op == 0xC6 && f[2] == 0x00 && n >= 7) { /* PARAM_SEND from the scanner: current values */
         log_bytes("reply", f, n);
-        scanner_config_ctx_t before = *ctx;
+        bool asked = s_collecting;
         /* After length, opcode, source, status and beep come [prefix] param value ... */
         size_t k = 5, end = n - 2;
         while (k < end) {
@@ -792,25 +842,21 @@ static void handle_frame(scanner_config_ctx_t *ctx, const uint8_t *f, size_t n) 
             if (k + 2 > end) break; /* need param and value */
             uint8_t param = f[k++];
             uint8_t value = f[k++];
-            if (sync_apply(ctx, prefix, param, value)) s_sync_values++;
+            if (asked) { s_rep[rep_page(prefix)][param] = value; s_sync_values++; }
         }
         /* SSI: acknowledge messages from the scanner (CMD_ACK, manual Table 6-1) */
         static const uint8_t ACK[] = { 0x04, 0xD0, 0x04, 0x00, 0xFF, 0x28 };
         if (ctx->serial_fd >= 0) { ssize_t w = write(ctx->serial_fd, ACK, sizeof(ACK)); LV_UNUSED(w); }
 
-        bool asked = (s_sync == SYNC_WAITING);
-        if (asked && s_sync_values > 0) {
+        if (asked && s_sync == SYNC_WAITING && s_sync_values > 0) {
             s_sync = SYNC_DONE;
             if (s_sync_timeout) { lv_timer_delete(s_sync_timeout); s_sync_timeout = NULL; }
-        }
-        /* Redraw once the burst of replies is over, but only if a read was asked
-         * for or a value really changed (not for every "are you there?" answer) */
-        if (asked || memcmp(&before, ctx, sizeof(before)) != 0) {
-            if (s_sync_refresh) lv_timer_reset(s_sync_refresh);
-            else {
-                s_sync_refresh = lv_timer_create(sync_refresh_cb, 200, NULL);
-                lv_timer_set_repeat_count(s_sync_refresh, 1);
-            }
+            /* Compare once all replies are in (the values can come in several frames) */
+            if (s_sync_refresh) lv_timer_delete(s_sync_refresh);
+            s_sync_refresh = lv_timer_create(sync_settle_cb, 300, NULL);
+            lv_timer_set_repeat_count(s_sync_refresh, 1);
+        } else if (s_sync_refresh) {
+            lv_timer_reset(s_sync_refresh); /* more values of the same check */
         }
         update_conn_labels();
     } else if (op == 0xD1) {
@@ -875,9 +921,17 @@ static void sync_timeout_cb(lv_timer_t *t) {
     s_sync_timeout = NULL;
     if (s_sync != SYNC_WAITING) return;
     s_sync = SYNC_FAILED;
+    s_collecting = false;
     if (s_ever_replied) s_link = SCANNER_LINK_NO_RESPONSE; /* it used to answer: it's gone quiet */
     update_conn_labels();
-    if (s_cfg_scr) toast_show(TOAST_WARN, "Couldn't read the scanner's settings. Showing the last saved values.");
+    /* A scanner that has never answered a read may simply not support it: send it
+     * everything once when it connects (not on every check, to spare its memory) */
+    if (s_check_on_connect && !s_ever_replied && s_ctx && s_ctx->serial_fd >= 0) {
+        fprintf(stderr, "[scanner] no answer to the settings read: sending all settings\n");
+        push_differences(true);
+    } else if (s_cfg_scr) {
+        toast_show(TOAST_WARN, "The scanner didn't answer, so its settings couldn't be checked");
+    }
 }
 
 static void send_request(scanner_config_ctx_t *ctx, const uint8_t *params, size_t n) {
@@ -978,8 +1032,12 @@ scanner_sync_t scanner_config_sync_state(void) {
     }
 }
 
-bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx) {
+static bool check_start(scanner_config_ctx_t *ctx, bool on_connect) {
     if (!ctx || ctx->serial_fd < 0) return false;
+    if (s_push_timer) return true; /* still sending the last corrections */
+    s_check_on_connect = on_connect;
+    memset(s_rep, 0xFF, sizeof(s_rep)); /* -1 = not reported */
+    s_collecting = true;
     /* Wake the scanner first: it may be asleep between reads (manual, Appendix 6) */
     static const uint8_t WAKE = 0x00;
     ssize_t w = write(ctx->serial_fd, &WAKE, 1);
@@ -996,6 +1054,10 @@ bool scanner_config_request_from_scanner(scanner_config_ctx_t *ctx) {
     lv_timer_set_repeat_count(s_sync_timeout, 1);
     update_conn_labels();
     return true;
+}
+
+bool scanner_config_check_scanner(scanner_config_ctx_t *ctx) {
+    return check_start(ctx, false);
 }
 
 /* =========================================================================
@@ -1562,10 +1624,7 @@ static void swatch_cb(lv_event_t *e) {
  * ========================================================================= */
 /* Read/write a context field of any integer size (bool, uint8_t, enum) */
 static int field_get(size_t off, size_t size) {
-    const uint8_t *p = (const uint8_t *)s_ctx + off;
-    if (size == 1) return *p;
-    if (size == sizeof(int)) { int v; memcpy(&v, p, sizeof(v)); return v; }
-    return 0;
+    return field_get_in(s_ctx, off, size);
 }
 static void field_set(size_t off, size_t size, int v) {
     uint8_t *p = (uint8_t *)s_ctx + off;
@@ -1715,9 +1774,9 @@ static void update_conn_labels(void) {
         else if (silent) lv_label_set_text(s_lbl_conn_sub, "The port is open but the scanner isn't answering. "
                                                          "Check its cable and power.");
         else lv_label_set_text_fmt(s_lbl_conn_sub, "Connected at %s baud, 8N1. %s", BAUD_NAMES[s_ctx->baud_rate],
-                                   s_sync == SYNC_DONE    ? "Settings below were read from the scanner." :
-                                   s_sync == SYNC_FAILED  ? "Couldn't read the scanner's settings; showing saved values." :
-                                   s_sync == SYNC_WAITING ? "Reading settings..." : "");
+                                   s_sync == SYNC_DONE    ? "The scanner uses the settings below." :
+                                   s_sync == SYNC_FAILED  ? "The scanner didn't answer, so its settings couldn't be checked." :
+                                   s_sync == SYNC_WAITING ? "Checking the scanner's settings..." : "");
     }
 }
 
@@ -1908,11 +1967,6 @@ static void apply_display_defaults(void) {
     toast_show(TOAST_OK, "Display settings restored");
 }
 
-static void read_scanner_btn_cb(lv_event_t *e) {
-    LV_UNUSED(e);
-    if (!scanner_config_request_from_scanner(s_ctx)) toast_show(TOAST_ERR, "Scanner not connected");
-    else toast_show(TOAST_INFO, "Reading settings from the scanner...");
-}
 
 static void factory_btn_cb(lv_event_t *e) {
     LV_UNUSED(e);
@@ -2246,8 +2300,6 @@ static void build_system_page(lv_obj_t *page) {
     make_button(prow, "Change", C_CARD_HI, C_TEXT, change_pin_btn_cb, NULL);
 
     card = make_section(page, "SCANNER");
-    lv_obj_t *rrow = make_row(card, "Read from scanner", "Ask the scanner for its current settings", false, NULL);
-    make_button(rrow, LV_SYMBOL_DOWNLOAD, C_CARD_HI, C_TEXT, read_scanner_btn_cb, NULL);
     switch_setting_row(card, &SW_SETUPCODES,
                        "Lets setup barcodes from the manual change scanner settings. "
                        "Turn off so customers can't change them.");
@@ -2410,7 +2462,7 @@ static void status_chip_cb(lv_event_t *e) {
         return;
     }
     if (s_sync == SYNC_WAITING) return; /* already checking */
-    scanner_config_request_from_scanner(s_ctx);
+    scanner_config_check_scanner(s_ctx);
 }
 
 static void build_header(lv_obj_t *scr, int32_t header_h) {
@@ -2991,7 +3043,7 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
     /* If another baud rate was saved, open the host side at that speed too */
     if (ctx->baud_rate != SCANNER_BAUD_9600) apply_host_baud_rate(serial_fd, ctx->baud_rate);
     s_ctx = ctx;
-    scanner_config_request_from_scanner(ctx); /* replies are read through scanner_config_rx_filter() */
+    check_start(ctx, true); /* put the scanner on these settings; replies come through scanner_config_rx_filter() */
 }
 
 void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
@@ -3004,10 +3056,11 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
     if (serial_fd >= 0) {
         s_last_rx_tick = lv_tick_get();
         if (ctx->baud_rate != SCANNER_BAUD_9600) apply_host_baud_rate(serial_fd, ctx->baud_rate);
-        scanner_config_request_from_scanner(ctx); /* it may have been changed while away */
+        check_start(ctx, true); /* it may have been changed by another device while away */
         if (s_cfg_scr && !was_open) toast_show(TOAST_OK, "Scanner connected");
     } else {
         s_sync = SYNC_IDLE;
+        s_collecting = false;
         if (s_cfg_scr && was_open) toast_show(TOAST_ERR, "Scanner disconnected");
     }
     update_conn_labels();
@@ -3017,7 +3070,7 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
 static void open_settings_now(void) {
     s_dirty = false;
     build_screen(0);
-    scanner_config_request_from_scanner(s_ctx); /* show what the scanner is really set to */
+    scanner_config_check_scanner(s_ctx); /* make sure the scanner matches what is shown */
     lv_screen_load_anim(s_cfg_scr, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
 }
 

@@ -599,7 +599,7 @@ static void status_chip_cb(lv_event_t * e) {
     checking_link = true;
     render_state();
     if (serial_fd < 0) link_monitor_timer(NULL);                 /* try to reopen the port now */
-    if (serial_fd >= 0) scanner_config_request_from_scanner(&scanner_cfg_ctx);
+    if (serial_fd >= 0) scanner_config_check_scanner(&scanner_cfg_ctx);
     /* Keep the spinner for at least 0.6 s so the check is visible */
     lv_timer_t * t = lv_timer_create(check_done_timer, 600, NULL);
     LV_UNUSED(t);
@@ -798,6 +798,15 @@ static void serial_lost(void) {
     scanner_config_set_serial_fd(&scanner_cfg_ctx, -1);
     if (clear_code_timer) { lv_timer_delete(clear_code_timer); clear_code_timer = NULL; }
     reset_code_display();
+}
+
+/* Every few minutes: make sure the scanner still uses this app's settings (it may
+ * have been changed with a setup barcode). Not while a touch-mode scan is running. */
+#define SCANNER_CHECK_MS (5 * 60 * 1000)
+static void scanner_check_timer(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (serial_fd < 0 || kiosk_state == KIOSK_SCANNING || checking_link) return;
+    scanner_config_check_scanner(&scanner_cfg_ctx);
 }
 
 /* Once a second: reconnect when the port comes back, notice when it disappears,
@@ -1098,5 +1107,6 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     lv_timer_create(serial_poll_timer, 20, NULL);  /* every 20 ms: scans show without delay */
     lv_timer_create(link_monitor_timer, 1000, NULL);
     lv_timer_create(clock_timer_cb, 250, NULL);
-    lv_timer_create(saver_timer_cb, 500, NULL);    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
+    lv_timer_create(saver_timer_cb, 500, NULL);
+    lv_timer_create(scanner_check_timer, SCANNER_CHECK_MS, NULL); /* keep the scanner on these settings */    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
 }
