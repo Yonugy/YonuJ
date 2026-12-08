@@ -17,6 +17,7 @@
 
 #include "assets/scroll_up_qr.h"
 #include "assets/scroll_down_qr.h"
+#include "clock_font.h"   /* big sharp digits for the screen saver clock */
 
 // UI Widgets for Full-Screen Layout (1920x1080)
 // static lv_obj_t * ta_barcode;
@@ -459,7 +460,18 @@ static void saver_show(void) {
     uint32_t dim = 0x9CA3AF; /* soft grey: readable, not glaring */
     saver_time = lv_label_create(saver_box);
     lv_label_set_text(saver_time, "");
-    lv_obj_set_style_text_font(saver_time, scanner_config_get_font(255), 0); /* biggest enabled font */
+    /* Big, sharp digits: the biggest clock font that fits about a quarter of the
+     * screen height and half its width (never zoomed) */
+    {
+        int32_t sw = lv_display_get_horizontal_resolution(disp), sh = lv_display_get_vertical_resolution(disp);
+        const lv_font_t * tf = CLOCK_FONTS[CLOCK_FONT_COUNT - 1];
+        for (int i = 0; i < CLOCK_FONT_COUNT; i++) {
+            lv_point_t ts;
+            lv_text_get_size(&ts, "88:88", CLOCK_FONTS[i], 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (ts.y <= sh * 28 / 100 && ts.x <= sw * 55 / 100) { tf = CLOCK_FONTS[i]; break; }
+        }
+        lv_obj_set_style_text_font(saver_time, tf, 0);
+    }
     lv_obj_set_style_text_color(saver_time, lv_color_hex(dim), 0);
     saver_date = lv_label_create(saver_box);
     lv_label_set_text(saver_date, "");
@@ -470,10 +482,6 @@ static void saver_show(void) {
     lv_obj_set_style_text_font(hint, font_dp(14), 0);
     lv_obj_set_style_text_color(hint, lv_color_hex(0x6B7280), 0);
     lv_obj_set_style_margin_top(hint, K(10), 0);
-
-    /* The time uses the biggest font this build has, at its real size: never
-     * zoomed, so it stays sharp. Enable LV_FONT_MONTSERRAT_48 in lv_conf.h for
-     * the biggest clock. */
 
     saver_moved_tick = 0;
     saver_update();
