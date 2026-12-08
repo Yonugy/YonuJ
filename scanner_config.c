@@ -51,6 +51,15 @@ static inline void obj_set_flag(lv_obj_t *o, lv_obj_flag_t f, bool en) {
 #define obj_set_hidden(o, en)     obj_set_flag((o), LV_OBJ_FLAG_HIDDEN, (en))
 #endif
 
+/* Turn off the theme's grey-out on disabled parts, so our own disabled colours
+ * show as set. LVGL 9.2 greys out with a colour filter, 9.6 with recolor. */
+static inline void no_grey_out(lv_obj_t *o, lv_style_selector_t sel) {
+    lv_obj_set_style_color_filter_opa(o, LV_OPA_TRANSP, sel);
+#if LVGL_VERSION_MAJOR > 9 || (LVGL_VERSION_MAJOR == 9 && LVGL_VERSION_MINOR >= 6)
+    lv_obj_set_style_recolor_opa(o, LV_OPA_TRANSP, sel);
+#endif
+}
+
 /* =========================================================================
  *  Scanner settings
  *  Every command is a PARAM_SEND frame from the GM69 manual, Appendix 6,
@@ -482,7 +491,7 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *txt, uint32_t bg, uin
     lv_obj_set_style_bg_color(btn, lv_color_hex(C_BORDER), LV_STATE_DISABLED);
     lv_obj_set_style_text_color(btn, lv_color_hex(fg), 0);
     lv_obj_set_style_text_color(btn, lv_color_hex(C_MUTED), LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(btn, LV_OPA_TRANSP, LV_STATE_DISABLED); /* no theme grey-out */
+    no_grey_out(btn, LV_STATE_DISABLED); /* no theme grey-out */
     lv_obj_set_style_bg_opa(btn, LV_OPA_50, LV_STATE_DISABLED);
     lv_obj_set_style_pad_hor(btn, SC(18), 0);
     if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
@@ -1029,8 +1038,8 @@ static lv_obj_t *seg_create_ud(lv_obj_t *parent, const char *const *map, uint32_
     lv_obj_set_style_bg_opa(bm, LV_OPA_COVER, LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
     lv_obj_set_style_bg_color(bm, lv_color_hex(C_CARD_HI), LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
     lv_obj_set_style_text_color(bm, lv_color_hex(C_SUBTEXT), LV_PART_ITEMS | LV_STATE_CHECKED | LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_ITEMS | LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(bm, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DISABLED);
+    no_grey_out(bm, LV_PART_ITEMS | LV_STATE_DISABLED);
+    no_grey_out(bm, LV_PART_MAIN | LV_STATE_DISABLED);
 
     lv_obj_add_event_cb(bm, cb, LV_EVENT_VALUE_CHANGED, (void *)user_data);
     return bm;
@@ -1155,9 +1164,9 @@ static lv_obj_t *make_switch_ud(lv_obj_t *row, bool checked, bool enabled, lv_ev
     lv_obj_set_style_pad_all(sw, -SC(2), LV_PART_KNOB);
     if (checked) lv_obj_add_state(sw, LV_STATE_CHECKED);
     if (!enabled) lv_obj_add_state(sw, LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_INDICATOR | LV_STATE_DISABLED);
-    lv_obj_set_style_color_filter_opa(sw, LV_OPA_TRANSP, LV_PART_KNOB | LV_STATE_DISABLED);
+    no_grey_out(sw, LV_PART_MAIN | LV_STATE_DISABLED);
+    no_grey_out(sw, LV_PART_INDICATOR | LV_STATE_DISABLED);
+    no_grey_out(sw, LV_PART_KNOB | LV_STATE_DISABLED);
     lv_obj_set_style_opa(sw, LV_OPA_40, LV_STATE_DISABLED);
     lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, (void *)user_data);
     return sw;
@@ -1644,9 +1653,17 @@ static void after_aimer(void) {
 }
 
 /* Grey out (and lock) every control inside obj, or unlock them */
-static void set_disabled_tree(lv_obj_t *obj, bool disabled) {
+static void set_disabled(lv_obj_t *obj, bool disabled) {
     if (disabled) lv_obj_add_state(obj, LV_STATE_DISABLED);
     else lv_obj_remove_state(obj, LV_STATE_DISABLED);
+    /* A segmented control draws each option from its own state, so mark them too */
+    if (lv_obj_check_type(obj, &lv_buttonmatrix_class)) {
+        if (disabled) lv_buttonmatrix_set_button_ctrl_all(obj, LV_BUTTONMATRIX_CTRL_DISABLED);
+        else lv_buttonmatrix_clear_button_ctrl_all(obj, LV_BUTTONMATRIX_CTRL_DISABLED);
+    }
+}
+static void set_disabled_tree(lv_obj_t *obj, bool disabled) {
+    set_disabled(obj, disabled);
     uint32_t n = lv_obj_get_child_count(obj);
     for (uint32_t i = 0; i < n; i++) set_disabled_tree(lv_obj_get_child(obj, (int32_t)i), disabled);
 }
@@ -1927,10 +1944,7 @@ static lv_obj_t *s_saver_seg;
 static void saver_switch_cb(lv_event_t *e) {
     s_ctx->screensaver_enabled = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
     s_dirty = true;
-    if (s_saver_seg) {
-        if (s_ctx->screensaver_enabled) lv_obj_remove_state(s_saver_seg, LV_STATE_DISABLED);
-        else lv_obj_add_state(s_saver_seg, LV_STATE_DISABLED);
-    }
+    if (s_saver_seg) set_disabled(s_saver_seg, !s_ctx->screensaver_enabled);
     toast_show(TOAST_OK, s_ctx->screensaver_enabled ? "Screen saver on" : "Screen saver off");
 }
 static void saver_time_cb(lv_event_t *e) {
@@ -2200,7 +2214,7 @@ static void build_display_page(lv_obj_t *tab) {
         if (SAVER_MIN[i] * 60000u == s_ctx->screensaver_ms) saver_idx = i;
     }
     s_saver_seg = seg_create(card, SAVER_MAP, 1, saver_idx, saver_time_cb);
-    if (!s_ctx->screensaver_enabled) lv_obj_add_state(s_saver_seg, LV_STATE_DISABLED);
+    if (!s_ctx->screensaver_enabled) set_disabled(s_saver_seg, true);
 
     refresh_display_widgets();
 }
@@ -2661,7 +2675,7 @@ static char s_pin_buf[PIN_LEN + 1], s_pin_first[PIN_LEN + 1];
 static int s_pin_n = 0;
 static pin_mode_t s_pin_mode;
 static int s_pin_fails = 0;
-static int s_pin_lock_left = 0;              /* seconds left in a lockout */
+static uint32_t s_pin_lock_start = 0;        /* tick when the lockout began (survives closing the pad) */
 static lv_timer_t *s_pin_lock_timer = NULL;
 
 /* Compact SHA-256 (FIPS 180-4) for the PIN hash */
@@ -2756,26 +2770,39 @@ static void pin_shake(void) {
     lv_anim_start(&a);
 }
 
+#define PIN_KEY_CANCEL 9 /* button id of "Cancel" in the keypad map */
+static void pin_pad_lock(bool on) {
+    for (uint32_t id = 0; id < 12; id++) {
+        if (id == PIN_KEY_CANCEL) continue;
+        if (on) lv_buttonmatrix_set_button_ctrl(s_pin_pad, id, LV_BUTTONMATRIX_CTRL_DISABLED);
+        else lv_buttonmatrix_clear_button_ctrl(s_pin_pad, id, LV_BUTTONMATRIX_CTRL_DISABLED);
+    }
+}
+
 static void pin_lock_tick(lv_timer_t *t) {
     LV_UNUSED(t);
     if (!s_pin) return;
-    if (--s_pin_lock_left > 0) {
-        char m[64];
-        snprintf(m, sizeof(m), "Too many wrong tries. Try again in %d s", s_pin_lock_left);
+    int32_t left = PIN_LOCK_S - (int32_t)(lv_tick_elaps(s_pin_lock_start) / 1000);
+    if (left > 0) {
+        char m[96];
+        snprintf(m, sizeof(m), "Too many wrong tries.\nTry again in %d s, or tap Cancel to go back.", (int)left);
         pin_set_text(NULL, m, C_ERR);
         return;
     }
     lv_timer_delete(s_pin_lock_timer);
     s_pin_lock_timer = NULL;
     s_pin_fails = 0;
-    lv_obj_remove_state(s_pin_pad, LV_STATE_DISABLED);
+    pin_pad_lock(false);
     pin_set_text(NULL, "", C_MUTED);
 }
 
-static void pin_start_lockout(void) {
-    s_pin_lock_left = PIN_LOCK_S + 1;
-    lv_obj_add_state(s_pin_pad, LV_STATE_DISABLED);
-    s_pin_lock_timer = lv_timer_create(pin_lock_tick, 1000, NULL);
+/* Lockout: digits and backspace are disabled, Cancel stays usable so the kiosk
+ * can go back to scanning. The countdown keeps running if the pad is closed, so
+ * Cancel + reopen does not give more tries. */
+static void pin_start_lockout(bool fresh) {
+    if (fresh) s_pin_lock_start = lv_tick_get();
+    pin_pad_lock(true);
+    s_pin_lock_timer = lv_timer_create(pin_lock_tick, 250, NULL);
     pin_lock_tick(NULL);
 }
 
@@ -2797,7 +2824,7 @@ static void pin_complete_cb(lv_timer_t *t) {
         }
         pin_shake();
         if (++s_pin_fails >= PIN_MAX_TRIES) {
-            pin_start_lockout();
+            pin_start_lockout(true);
         } else {
             char m[64];
             snprintf(m, sizeof(m), "Wrong PIN. %d %s left.", PIN_MAX_TRIES - s_pin_fails,
@@ -2827,8 +2854,9 @@ static void pin_key_cb(lv_event_t *e) {
     lv_obj_t *bm = lv_event_get_target_obj(e);
     uint32_t id = lv_buttonmatrix_get_selected_button(bm);
     const char *txt = lv_buttonmatrix_get_button_text(bm, id);
-    if (!txt || !s_pin || s_pin_lock_timer) return;
-    if (strcmp(txt, "Cancel") == 0) { pin_close(); return; }
+    if (!txt || !s_pin) return;
+    if (strcmp(txt, "Cancel") == 0) { pin_close(); return; } /* works during a lockout too */
+    if (s_pin_lock_timer) return;
     if (strcmp(txt, LV_SYMBOL_BACKSPACE) == 0) {
         if (s_pin_n > 0) s_pin_buf[--s_pin_n] = '\0';
     } else if (txt[0] >= '0' && txt[0] <= '9' && s_pin_n < PIN_LEN) {
@@ -2913,11 +2941,16 @@ static void pin_open(pin_mode_t mode) {
     lv_obj_set_style_text_font(s_pin_pad, s_font_title, LV_PART_ITEMS);
     lv_obj_set_style_bg_color(s_pin_pad, lv_color_hex(C_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
     lv_obj_set_style_text_color(s_pin_pad, lv_color_hex(C_ON_ACCENT), LV_PART_ITEMS | LV_STATE_PRESSED);
-    lv_obj_set_style_opa(s_pin_pad, LV_OPA_40, LV_STATE_DISABLED);
+    /* Locked keys: faded, so Cancel stands out as the one that still works */
+    no_grey_out(s_pin_pad, LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(s_pin_pad, lv_color_hex(C_CARD), LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_bg_opa(s_pin_pad, LV_OPA_40, LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(s_pin_pad, lv_color_hex(C_MUTED), LV_PART_ITEMS | LV_STATE_DISABLED);
+    lv_obj_set_style_text_opa(s_pin_pad, LV_OPA_50, LV_PART_ITEMS | LV_STATE_DISABLED);
     lv_obj_add_event_cb(s_pin_pad, pin_key_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     pin_show_dots();
-    if (mode == PIN_UNLOCK && s_pin_fails >= PIN_MAX_TRIES) pin_start_lockout(); /* still locked out */
+    if (mode == PIN_UNLOCK && s_pin_fails >= PIN_MAX_TRIES) pin_start_lockout(false); /* still locked out: countdown continues */
 }
 
 static void change_pin_btn_cb(lv_event_t *e) {

@@ -1064,6 +1064,11 @@ static void kiosk_build_ui(void) {
 void yonukiosk_init(const char *port_path, bool touch_mode) {
     LV_UNUSED(touch_mode);
 
+    /* Show all times in Malaysia time (GMT+8, no daylight saving), whatever the
+     * Pi or container is set to. The database keeps plain Unix ms, so it is unaffected. */
+    setenv("TZ", "<+08>-8", 1);
+    tzset();
+
     init_tty_graphics("/dev/tty2");
     setup_serial(port_path);
     scanner_config_init(&scanner_cfg_ctx, serial_fd); /* also loads saved settings */
