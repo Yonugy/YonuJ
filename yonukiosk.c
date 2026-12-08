@@ -22,7 +22,9 @@
 // static lv_obj_t * ta_barcode;
 // static lv_obj_t * table_log;
 static lv_obj_t * main_screen = NULL;
+#define KIOSK_TITLE "YonuKiosk Inventory Tracker"
 static lv_obj_t * lbl_title = NULL;
+static lv_obj_t * lbl_clock = NULL;  /* live date and time under the title */
 static lv_obj_t * lbl_status;
 static lv_obj_t * card_code;
 static lv_obj_t * lbl_code;
@@ -159,12 +161,15 @@ static void fit_code_font(void) {
 }
 
 /* Apply colours and text for the current state */
-/* "14:32:05" from ms since 1970 */
+/* "07 Dec 2026, 14:32:05" from ms since 1970 (month as a word: no 07/12 vs 12/07 mix-up) */
 static void fmt_clock(long long ms, char * out, size_t n) {
+    static const char * const MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     time_t t = (time_t)(ms / 1000);
     struct tm lt;
     localtime_r(&t, &lt);
-    strftime(out, n, "%H:%M:%S", &lt);
+    snprintf(out, n, "%02d %s %04d, %02d:%02d:%02d", lt.tm_mday, MON[lt.tm_mon % 12], lt.tm_year + 1900,
+             lt.tm_hour, lt.tm_min, lt.tm_sec);
 }
 
 /* "45s", "12m 05s", "2h 15m 03s", "3d 4h 12m" */
@@ -182,6 +187,36 @@ static void card_pulse_exec(void * obj, int32_t v) {
     lv_obj_set_style_border_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
 }
 
+/* Largest font (up to want_px) that shows `text` on one line within `avail` px */
+static int32_t fit_one_line(lv_obj_t * lbl, const char * text, int32_t want_px, int32_t avail) {
+    const lv_font_t * f = scanner_config_get_font(12);
+    int32_t px;
+    for (px = want_px; px >= 12; px--) {
+        f = scanner_config_get_font((uint8_t)LV_MIN(px, 255));
+        lv_point_t sz;
+        lv_text_get_size(&sz, text, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (sz.x <= avail) break;
+    }
+    lv_obj_set_style_text_font(lbl, f, 0);
+    lv_obj_set_height(lbl, lv_font_get_line_height(f)); /* never more than one line */
+    return LV_MAX(px, 12);
+}
+
+/* Title and clock each on one line: shrink their fonts to the room left
+ * next to the settings button and the status chip (whose text changes) */
+static void fit_header(void) {
+    if (!lbl_title || !lbl_clock) return;
+    lv_obj_t * col = lv_obj_get_parent(lbl_title);
+    lv_obj_update_layout(lv_obj_get_parent(col));
+    int32_t avail = lv_obj_get_content_width(col);
+    if (avail <= 0) return;
+    bool narrow = (float)lv_display_get_horizontal_resolution(lv_display_get_default()) / ui_k < 600.0f;
+    /* measure the real title: a shortened label returns its "..." text */
+    int32_t title_px = fit_one_line(lbl_title, KIOSK_TITLE, K(narrow ? 16 : 20), avail);
+    /* clock: never bigger than the title */
+    fit_one_line(lbl_clock, "28 Sep 2026, 23:59:59", LV_MIN(K(narrow ? 13 : 14), title_px), avail);
+}
+
 static void render_state(void) {
     const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
     uint32_t caption_hex = st->accent_color_hex;
@@ -192,7 +227,7 @@ static void render_state(void) {
     switch (kiosk_state) {
         case KIOSK_SCANNED: {
             const scan_result_t * r = &last_result;
-            char tin[16], tout[16], dur[48];
+            char tin[32], tout[32], dur[48];
             fmt_clock(r->out_ms, tout, sizeof(tout));
             lv_label_set_text(lbl_code, last_code);
             code_opa = LV_OPA_COVER;
@@ -264,8 +299,15 @@ static void render_state(void) {
     lv_led_set_color(status_led, lv_color_hex(online ? COLOR_OK : COLOR_ERR));
     kiosk_set_hidden(status_led, checking_link);
     kiosk_set_hidden(status_spin, !checking_link);
-    lv_label_set_text(lbl_status, checking_link ? "Checking..." : serial_fd < 0 ? "Scanner disconnected"
-                                  : scanner_silent ? "No response" : "Scanner ready");
+    /* Short words on narrow screens, so the title and clock keep their room */
+    bool narrow_hdr = (float)lv_display_get_horizontal_resolution(lv_display_get_default()) / ui_k < 600.0f;
+    const char * status = checking_link ? "Checking..."
+                          : serial_fd < 0 ? (narrow_hdr ? "Disconnected" : "Scanner disconnected")
+                          : scanner_silent ? "No response" : (narrow_hdr ? "Ready" : "Scanner ready");
+    if (strcmp(lv_label_get_text(lbl_status), status) != 0) {
+        lv_label_set_text(lbl_status, status);
+        fit_header(); /* the chip changed width */
+    }
 
     /* Touch mode: the card is the scan button; it pulses while scanning */
     lv_anim_delete(card_code, card_pulse_exec);
@@ -293,6 +335,7 @@ static void yonukiosk_apply_display_config(void) {
 
     lv_obj_set_style_bg_color(screen, lv_color_hex(st->bg_color_hex), 0);
     lv_obj_set_style_text_color(lbl_title, lv_color_hex(st->text_color_hex), 0);
+    if (lbl_clock) lv_obj_set_style_text_color(lbl_clock, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_text_color(lbl_status, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_bg_color(status_chip, lv_color_hex(st->surface_color_hex), 0);
     lv_obj_set_style_bg_color(cfg_btn, lv_color_hex(st->surface_color_hex), 0);
@@ -746,6 +789,14 @@ static void setup_serial(const char * port_path) {
     tcsetattr(serial_fd, TCSANOW, &tty);
 }
 
+static void clock_timer_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (!lbl_clock) return;
+    char buf[32];
+    fmt_clock((long long)time(NULL) * 1000, buf, sizeof(buf));
+    if (strcmp(lv_label_get_text(lbl_clock), buf) != 0) lv_label_set_text(lbl_clock, buf); /* redraw only on change */
+}
+
 /* Build the kiosk screen for the current size. Called at start, and again
  * when the interface size changes in Settings. */
 static void kiosk_build_ui(void) {
@@ -791,11 +842,25 @@ static void kiosk_build_ui(void) {
     lv_obj_set_style_text_font(cfg_lbl, font_dp(16), 0);
     lv_obj_center(cfg_lbl);
 
-    lbl_title = lv_label_create(header);
-    lv_label_set_text(lbl_title, "YonuKiosk Inventory Tracker");
+    /* Title with the live date and time underneath */
+    lv_obj_t * title_col = lv_obj_create(header);
+    lv_obj_remove_style_all(title_col);
+    lv_obj_set_height(title_col, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(title_col, 1);
+    lv_obj_set_flex_flow(title_col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(title_col, K(2), 0);
+    lv_obj_set_scrollable(title_col, false);
+    lbl_title = lv_label_create(title_col);
+    lv_label_set_text(lbl_title, KIOSK_TITLE);
     lv_label_set_long_mode(lbl_title, LV_LABEL_LONG_DOT);
-    lv_obj_set_flex_grow(lbl_title, 1);
+    lv_obj_set_width(lbl_title, lv_pct(100));
     lv_obj_set_style_text_font(lbl_title, font_dp(narrow ? 16 : 20), 0); /* smaller on narrow screens so it fits */
+    lbl_clock = lv_label_create(title_col);
+    lv_obj_set_style_text_font(lbl_clock, font_dp(narrow ? 13 : 14), 0);
+    lv_obj_set_style_text_opa(lbl_clock, LV_OPA_70, 0);
+    lv_label_set_long_mode(lbl_clock, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lbl_clock, lv_pct(100));
+    clock_timer_cb(NULL);
 
     status_chip = lv_obj_create(header);
     lv_obj_remove_style_all(status_chip);
@@ -913,4 +978,5 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     yonukiosk_apply_display_config();
     lv_timer_create(serial_poll_timer, 20, NULL);  /* every 20 ms: scans show without delay */
     lv_timer_create(link_monitor_timer, 1000, NULL);
+    lv_timer_create(clock_timer_cb, 250, NULL);    /* live clock: checked 4x a second so seconds tick on time */
 }
