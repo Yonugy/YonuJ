@@ -752,7 +752,12 @@ static bool ssi_checksum_ok(const uint8_t *f, size_t n) {
 }
 
 /* One setting as the scanner should have it */
-typedef struct { uint8_t prefix, param, value; const char *title; } wanted_t;
+typedef struct {
+    uint8_t prefix, param, value;
+    const char *title;
+    const seg_setting_t *seg;     /* where it comes from, to tell whether a reported value is understood */
+    const switch_setting_t *sw;
+} wanted_t;
 
 static int field_get_in(const scanner_config_ctx_t *ctx, size_t off, size_t size) {
     const uint8_t *p = (const uint8_t *)ctx + off;
@@ -774,22 +779,62 @@ static int build_wanted(const scanner_config_ctx_t *ctx, wanted_t *w, int cap) {
             o = v;
         }
         w[n++] = (wanted_t){ st->prefixes ? st->prefixes[o] : st->prefix, st->params ? st->params[o] : st->param,
-                             st->values[o], st->title };
+                             st->values[o], st->title, st, NULL };
     }
     for (int i = 0; i < ARRAY_LEN(ALL_SWITCHES) && n < cap; i++) {
         const switch_setting_t *sw = ALL_SWITCHES[i];
         bool on = field_get_in(ctx, sw->field_off, sw->field_size) != 0;
-        w[n++] = (wanted_t){ sw->prefix, sw->param, on ? sw->on_value : sw->off_value, sw->title };
+        w[n++] = (wanted_t){ sw->prefix, sw->param, on ? sw->on_value : sw->off_value, sw->title, NULL, sw };
     }
     if (n < cap) {
         uint8_t lvl = (ctx->buzzer_level >= 1 && ctx->buzzer_level <= 3) ? ctx->buzzer_level : 3;
-        w[n++] = (wanted_t){ 0x00, 0x8C, BEEP_VAL[lvl - 1], "Beep volume" };
+        w[n++] = (wanted_t){ 0x00, 0x8C, BEEP_VAL[lvl - 1], "Beep volume", NULL, NULL };
     }
     /* Baud rate is left out on purpose: changing it restarts the scanner's port */
     return n;
 }
 
-/* Send the queued settings one at a time, without blocking the screen */
+/* Does the reported value mean something this app knows for that setting? If not,
+ * the parameter probably means something else on this scanner's firmware, so the
+ * automatic check leaves it alone. */
+static bool rep_understood(const wanted_t *w, int v) {
+    if (w->sw) return v == w->sw->on_value || v == w->sw->off_value;
+    if (w->seg) {
+        const seg_setting_t *st = w->seg;
+        for (int o = 0; o < st->count; o++) {
+            uint8_t pf = st->prefixes ? st->prefixes[o] : st->prefix;
+            uint8_t pm = st->params ? st->params[o] : st->param;
+            if (pf == w->prefix && pm == w->param && (st->store_value || st->values[o] == v)) return true;
+        }
+        return false;
+    }
+    if (w->param == 0x8C) return v >= 0 && v <= 2;
+    return true;
+}
+
+static uint16_t s_run_skip[8];   /* skipped until the app restarts */
+static int s_run_skip_n = 0;
+
+static int key_find(const uint16_t *list, int n, uint16_t key) {
+    for (int i = 0; i < n && i < 8; i++) if (list[i] == key) return i;
+    return -1;
+}
+static void key_remove(uint16_t *list, uint8_t *n, uint16_t key) {
+    int i = key_find(list, *n, key);
+    if (i < 0) return;
+    list[i] = list[*n - 1];
+    (*n)--;
+}
+static bool auto_skipped(const scanner_config_ctx_t *ctx, uint8_t prefix, uint8_t param) {
+    uint16_t key = (uint16_t)((prefix << 8) | param);
+    return key_find(ctx->auto_skip, ctx->auto_skip_n, key) >= 0 || key_find(s_run_skip, s_run_skip_n, key) >= 0;
+}
+
+static uint8_t s_last_sent_prefix, s_last_sent_param;
+static const char *s_last_sent_title = "";
+
+/* Send the queued settings one at a time, 1.5 s apart, so that if the scanner drops
+ * off we know which setting did it */
 static void push_tick(lv_timer_t *t) {
     LV_UNUSED(t);
     if (!s_ctx || s_ctx->serial_fd < 0 || s_push_i >= s_push_n) {
@@ -809,6 +854,9 @@ static void push_tick(lv_timer_t *t) {
 #if SCANNER_CONFIG_LOG_SYNC
     fprintf(stderr, "[scanner] set back: %s\n", it->title);
 #endif
+    s_last_sent_prefix = it->prefix;
+    s_last_sent_param = it->param;
+    s_last_sent_title = it->title;
     if (scanner_send_raw_cmd(s_ctx, frame, n, it->title)) {
         s_push_sent++;
         s_any_pushed = true;
@@ -823,11 +871,26 @@ static void push_differences(bool all) {
     int n = build_wanted(s_ctx, w, 32);
     s_push_n = s_push_i = s_push_sent = 0;
     for (int i = 0; i < n; i++) {
+        if (auto_skipped(s_ctx, w[i].prefix, w[i].param)) continue; /* made the scanner drop off before */
         int pg = rep_page(w[i].prefix);
-        if (all || pg < 0 || s_rep[pg][w[i].param] != (int16_t)w[i].value) s_push_list[s_push_n++] = i;
+        int v = pg < 0 ? -1 : s_rep[pg][w[i].param];
+        uint16_t key = (uint16_t)((w[i].prefix << 8) | w[i].param);
+        if (v == (int16_t)w[i].value && key_find(s_ctx->auto_suspect, s_ctx->auto_suspect_n, key) >= 0) {
+            key_remove(s_ctx->auto_suspect, &s_ctx->auto_suspect_n, key); /* it took it and stayed: fine */
+            scanner_config_save(s_ctx, SCANNER_CONFIG_FILE);
+        }
+        if (!all && v >= 0 && !rep_understood(&w[i], v)) {
+            fprintf(stderr, "[scanner] leaving \"%s\" alone: the scanner reports %02X, which this app doesn't know\n",
+                    w[i].title, v);
+            continue;
+        }
+        if (all || v != (int16_t)w[i].value) s_push_list[s_push_n++] = i;
     }
     if (s_push_n == 0) { s_drop_streak = 0; return; } /* scanner matches: no loop */
-    if (!s_push_timer) s_push_timer = lv_timer_create(push_tick, 80, NULL);
+    if (!s_push_timer) {
+        s_push_timer = lv_timer_create(push_tick, 1500, NULL);
+        lv_timer_ready(s_push_timer); /* first one now */
+    }
 }
 
 static void sync_settle_cb(lv_timer_t *t) {
@@ -3076,6 +3139,23 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
         s_collecting = false;
         /* Dropped off within 10 s of a correction: the scanner probably restarts when
          * it gets one of these settings. Stop correcting so it can't loop. */
+        if (s_any_pushed && lv_tick_elaps(s_last_push_tick) < 3000 && s_ctx &&
+            !auto_skipped(s_ctx, s_last_sent_prefix, s_last_sent_param)) {
+            /* Dropped off right after this setting (e.g. it switched the scanner's USB mode) */
+            uint16_t key = (uint16_t)((s_last_sent_prefix << 8) | s_last_sent_param);
+            if (s_run_skip_n < 8) s_run_skip[s_run_skip_n++] = key;
+            if (key_find(s_ctx->auto_suspect, s_ctx->auto_suspect_n, key) >= 0) {
+                key_remove(s_ctx->auto_suspect, &s_ctx->auto_suspect_n, key);
+                if (s_ctx->auto_skip_n < 8) s_ctx->auto_skip[s_ctx->auto_skip_n++] = key;
+                fprintf(stderr, "[scanner] the scanner disconnected right after \"%s\" was sent, again: "
+                                "it won't be sent automatically any more\n", s_last_sent_title);
+            } else {
+                if (s_ctx->auto_suspect_n < 8) s_ctx->auto_suspect[s_ctx->auto_suspect_n++] = key;
+                fprintf(stderr, "[scanner] the scanner disconnected right after \"%s\" was sent: "
+                                "it won't be sent again until the app restarts\n", s_last_sent_title);
+            }
+            scanner_config_save(s_ctx, SCANNER_CONFIG_FILE);
+        }
         if (s_any_pushed && !s_auto_paused && lv_tick_elaps(s_last_push_tick) < 10000) {
             /* Dropped off right after a correction. One restart can be the scanner
              * applying it; three in a row means it loops, so stop correcting. */
@@ -3189,6 +3269,20 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     json_object_object_add(bc, "data_matrix", json_object_new_boolean(ctx->codes_datamatrix));
     json_object_object_add(bc, "pdf417", json_object_new_boolean(ctx->codes_pdf417));
     json_object_object_add(sc, "barcode_types", bc);
+    json_object *skip = json_object_new_array();
+    for (int i = 0; i < ctx->auto_skip_n && i < 8; i++) {
+        char k[8];
+        snprintf(k, sizeof(k), "%04X", ctx->auto_skip[i]);
+        json_object_array_add(skip, json_object_new_string(k));
+    }
+    json_object_object_add(sc, "auto_correct_skip", skip); /* settings the automatic check won't send */
+    json_object *sus = json_object_new_array();
+    for (int i = 0; i < ctx->auto_suspect_n && i < 8; i++) {
+        char k[8];
+        snprintf(k, sizeof(k), "%04X", ctx->auto_suspect[i]);
+        json_object_array_add(sus, json_object_new_string(k));
+    }
+    json_object_object_add(sc, "auto_correct_suspect", sus); /* dropped off once after these */
     json_object_object_add(root, "scanner", sc);
 
     json_object *li = json_object_new_object();
@@ -3264,6 +3358,17 @@ static void j_bool(json_object *o, const char *key, bool *out) {
     json_object *v = j_get(o, key);
     if (v && json_object_is_type(v, json_type_boolean)) *out = json_object_get_boolean(v);
 }
+/* A list like ["F2FA", "0089"] of (prefix << 8) | param, at most 8 */
+static void j_keys(json_object *arr, uint16_t *out, uint8_t *n) {
+    if (!arr || !json_object_is_type(arr, json_type_array)) return;
+    *n = 0;
+    for (size_t k = 0; k < json_object_array_length(arr) && *n < 8; k++) {
+        const char *str = json_object_get_string(json_object_array_get_idx(arr, k));
+        unsigned v;
+        if (str && sscanf(str, "%x", &v) == 1 && v <= 0xFFFF) out[(*n)++] = (uint16_t)v;
+    }
+}
+
 static bool j_int(json_object *o, const char *key, int lo, int hi, int *out) {
     json_object *v = j_get(o, key);
     if (!v || !json_object_is_type(v, json_type_int)) return false;
@@ -3315,6 +3420,8 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
     j_bool(bc, "qr_code", &ctx->codes_qr);
     j_bool(bc, "data_matrix", &ctx->codes_datamatrix);
     j_bool(bc, "pdf417", &ctx->codes_pdf417);
+    j_keys(j_get(sc, "auto_correct_skip"), ctx->auto_skip, &ctx->auto_skip_n);
+    j_keys(j_get(sc, "auto_correct_suspect"), ctx->auto_suspect, &ctx->auto_suspect_n);
 
     json_object *li = j_get(root, "lights");
     if ((i = j_index(J_LIGHT, 3, j_str(li, "illumination"))) >= 0) ctx->lighting_mode = (scanner_light_mode_t)i;

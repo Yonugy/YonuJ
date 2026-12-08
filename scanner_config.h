@@ -125,6 +125,14 @@ typedef struct scanner_config_ctx_s {
     /* System tab */
     scanner_baud_rate_t          baud_rate;
     bool                         setup_codes_enabled; /* scanner accepts setup barcodes */
+    /* Settings the automatic check must not send (the scanner dropped off right
+     * after one was sent, twice), as (prefix << 8) | param. Saved in settings.json. */
+    uint16_t                     auto_skip[8];
+    uint8_t                      auto_skip_n;
+    /* Settings that made it drop off once (could also have been someone unplugging
+     * it): skipped until the app restarts; a second time makes them auto_skip. */
+    uint16_t                     auto_suspect[8];
+    uint8_t                      auto_suspect_n;
 
     /* PIN for opening Settings: SHA-256 hex of the 6-digit PIN, "" = default 000000 */
     char                         pin_hash[65];
