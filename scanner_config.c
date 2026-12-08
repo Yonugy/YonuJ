@@ -177,7 +177,6 @@ static const switch_setting_t SW_STARTUP  = { "Beep at power-on", 0xF2, 0x0D, 1,
 static const switch_setting_t SW_MUTE     = { "Mute all sounds", 0xF2, 0x0C, 1, 0, FIELD(muted), after_mute };
 
 /* --- System --- */
-static const char *const BAUD_MAP[] = { "9600", "19200", "38400", "\n", "57600", "115200", "" };
 static const char *const BAUD_NAMES[] = { "9600", "19200", "38400", "57600", "115200" };
 static const uint8_t BAUD_VAL[] = { 0x06, 0x07, 0x08, 0x09, 0x0A };
 static const switch_setting_t SW_SETUPCODES = { "Setup barcodes", 0x00, 0xEC, 1, 0, FIELD(setup_codes_enabled), NULL };
@@ -354,7 +353,6 @@ static const char *const COLOR_HINTS[COLOR_TARGET_COUNT] = {
 
 typedef enum {
     CONFIRM_FACTORY_RESET = 0,
-    CONFIRM_BAUD,
     CONFIRM_DISPLAY_DEFAULTS
 } confirm_action_t;
 
@@ -387,7 +385,8 @@ static lv_obj_t *s_lbl_interval_desc;
 static lv_obj_t *s_seg_mode;
 static lv_obj_t *s_seg_interval;
 static lv_obj_t *s_seg_beep;
-static lv_obj_t *s_seg_baud;
+static lv_obj_t *s_lbl_baud_val;   /* "9600" on the Baud rate row */
+static lv_obj_t *s_baud_dlg = NULL; /* baud rate picker */
 static lv_obj_t *s_lbl_conn_sub;
 static lv_obj_t *s_preview_bg;
 static lv_obj_t *s_preview_card;
@@ -1183,16 +1182,10 @@ static void confirm_close(void) {
 static void confirm_btn_cb(lv_event_t *e) {
     bool ok = (bool)(intptr_t)lv_event_get_user_data(e);
     confirm_action_t action = s_confirm_action;
-    int arg = s_confirm_arg;
     confirm_close();
-
-    if (!ok) {
-        if (action == CONFIRM_BAUD) seg_select(s_seg_baud, (uint32_t)s_ctx->baud_rate); /* undo */
-        return;
-    }
+    if (!ok) return;
     switch (action) {
         case CONFIRM_FACTORY_RESET:    apply_factory_reset(); break;
-        case CONFIRM_BAUD:             apply_baud((scanner_baud_rate_t)arg); break;
         case CONFIRM_DISPLAY_DEFAULTS: apply_display_defaults(); break;
     }
 }
@@ -1710,20 +1703,121 @@ static void apply_baud(scanner_baud_rate_t baud) {
         s_ctx->baud_rate = baud;
         apply_host_baud_rate(s_ctx->serial_fd, baud); /* follow the scanner */
     }
-    seg_select(s_seg_baud, (uint32_t)s_ctx->baud_rate);
+    if (s_lbl_baud_val) lv_label_set_text(s_lbl_baud_val, BAUD_NAMES[s_ctx->baud_rate]);
     update_conn_labels();
 }
 
+/* ---- Baud rate picker: a list of big rows, Change only after picking a new speed ---- */
+static lv_obj_t *s_baud_rows[SCANNER_BAUD_COUNT];
+static lv_obj_t *s_baud_dots[SCANNER_BAUD_COUNT];
+static lv_obj_t *s_baud_ok;
+static int s_baud_sel;
+
+static void baud_dlg_close(void) {
+    if (s_baud_dlg) { lv_obj_delete_async(s_baud_dlg); s_baud_dlg = NULL; }
+}
+
+static void baud_dlg_show_sel(void) {
+    for (int i = 0; i < SCANNER_BAUD_COUNT; i++) {
+        bool on = (i == s_baud_sel);
+        lv_obj_set_style_border_color(s_baud_rows[i], lv_color_hex(on ? C_ACCENT : C_CARD_HI), 0);
+        lv_obj_set_style_bg_color(s_baud_rows[i], lv_color_hex(on ? C_CARD_HI : C_BG), 0);
+        lv_obj_set_style_border_color(s_baud_dots[i], lv_color_hex(on ? C_ACCENT : C_MUTED), 0);
+        lv_obj_set_style_bg_opa(s_baud_dots[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+    /* Change only when a different speed is picked: one stray tap changes nothing */
+    if (s_baud_sel == (int)s_ctx->baud_rate) lv_obj_add_state(s_baud_ok, LV_STATE_DISABLED);
+    else lv_obj_remove_state(s_baud_ok, LV_STATE_DISABLED);
+}
+
+static void baud_row_cb(lv_event_t *e) {
+    s_baud_sel = (int)(intptr_t)lv_event_get_user_data(e);
+    baud_dlg_show_sel();
+}
+
+static void baud_dlg_btn_cb(lv_event_t *e) {
+    bool change = (bool)(intptr_t)lv_event_get_user_data(e);
+    int sel = s_baud_sel;
+    baud_dlg_close();
+    if (change && sel != (int)s_ctx->baud_rate) apply_baud((scanner_baud_rate_t)sel);
+}
+
 static void baud_cb(lv_event_t *e) {
-    lv_obj_t *bm = lv_event_get_target_obj(e);
-    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-    if (id >= SCANNER_BAUD_COUNT || id == (uint32_t)s_ctx->baud_rate) return;
-    char msg[200];
-    snprintf(msg, sizeof(msg),
-             "The scanner and this kiosk will both switch to %s baud. "
-             "If the scanner can't use this speed, the connection will be lost until you switch back.",
-             BAUD_NAMES[id]);
-    confirm_show("Change baud rate?", msg, "Change", false, CONFIRM_BAUD, (int)id);
+    LV_UNUSED(e);
+    if (s_baud_dlg) return;
+    s_baud_sel = (int)s_ctx->baud_rate;
+    lv_display_t *disp = lv_display_get_default();
+    int32_t w = lv_display_get_horizontal_resolution(disp), h = lv_display_get_vertical_resolution(disp);
+    int32_t margin = SC(12), pad = SC(16), row_h = SC(52), gap = SC(6);
+
+    s_baud_dlg = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_baud_dlg);
+    lv_obj_set_size(s_baud_dlg, w, h);
+    lv_obj_set_style_bg_opa(s_baud_dlg, LV_OPA_60, 0);
+    lv_obj_set_style_bg_color(s_baud_dlg, lv_color_hex(0x000000), 0);
+    obj_set_clickable(s_baud_dlg, true);
+
+    /* Panel as tall as needed, but never taller than the screen: the list scrolls then */
+    int32_t natural = 2 * pad + lv_font_get_line_height(s_font_title) + 2 * lv_font_get_line_height(s_font_small) +
+                      SCANNER_BAUD_COUNT * (row_h + gap) + SC(48) + 3 * SC(12);
+    lv_obj_t *panel = lv_obj_create(s_baud_dlg);
+    lv_obj_set_size(panel, LV_MIN(w - 2 * margin, SC(440)), LV_MIN(natural, h - 2 * margin));
+    lv_obj_center(panel);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(C_CARD), 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(C_BORDER), 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_radius(panel, SC(18), 0);
+    lv_obj_set_style_pad_all(panel, pad, 0);
+    lv_obj_set_style_pad_row(panel, SC(12), 0);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+    obj_set_scrollable(panel, false);
+
+    make_label(panel, "Baud rate", s_font_title, C_TEXT);
+    lv_obj_t *info = make_label(panel, "The scanner and this kiosk both switch to the new speed. If the scanner "
+                                       "can't use it, the connection is lost until you switch back.",
+                                s_font_small, C_SUBTEXT);
+    lv_obj_set_width(info, lv_pct(100));
+    lv_label_set_long_mode(info, LV_LABEL_LONG_WRAP);
+
+    lv_obj_t *list = make_plain(panel);
+    lv_obj_set_width(list, lv_pct(100));
+    lv_obj_set_flex_grow(list, 1);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, gap, 0);
+    obj_set_scrollable(list, true);
+    for (int i = 0; i < SCANNER_BAUD_COUNT; i++) {
+        lv_obj_t *r = lv_button_create(list);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, lv_pct(100), row_h);
+        lv_obj_set_style_radius(r, SC(12), 0);
+        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(r, SC(2), 0);
+        lv_obj_set_style_pad_hor(r, SC(14), 0);
+        lv_obj_set_style_pad_column(r, SC(12), 0);
+        lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(r, baud_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_baud_dots[i] = make_plain(r); /* radio circle */
+        lv_obj_set_size(s_baud_dots[i], SC(18), SC(18));
+        lv_obj_set_style_radius(s_baud_dots[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(s_baud_dots[i], SC(3), 0);
+        lv_obj_set_style_bg_color(s_baud_dots[i], lv_color_hex(C_ACCENT), 0);
+        lv_obj_t *lbl = make_label(r, BAUD_NAMES[i], s_font_body, C_TEXT);
+        lv_obj_set_flex_grow(lbl, 1);
+        const char *note = (i == (int)s_ctx->baud_rate) ? "current" : (i == SCANNER_BAUD_9600) ? "factory setting" : NULL;
+        if (note) make_label(r, note, s_font_small, C_MUTED);
+        s_baud_rows[i] = r;
+    }
+
+    lv_obj_t *ftr = make_plain(panel);
+    lv_obj_set_width(ftr, lv_pct(100));
+    lv_obj_set_flex_flow(ftr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(ftr, SC(12), 0);
+    lv_obj_t *b_cancel = make_button(ftr, "Cancel", C_CARD_HI, C_TEXT, baud_dlg_btn_cb, (void *)(intptr_t)0);
+    s_baud_ok = make_button(ftr, "Change", C_ACCENT, C_ON_ACCENT, baud_dlg_btn_cb, (void *)(intptr_t)1);
+    lv_obj_set_flex_grow(b_cancel, 1);
+    lv_obj_set_flex_grow(s_baud_ok, 1);
+    baud_dlg_show_sel();
 }
 
 /* Scanner settings after a factory reset (GM69 manual defaults) */
@@ -2076,8 +2170,14 @@ static void build_display_page(lv_obj_t *tab) {
 static void build_system_page(lv_obj_t *page) {
     lv_obj_t *card = make_section(page, "CONNECTION");
     make_row(card, "Scanner port", "", false, &s_lbl_conn_sub);
-    make_row(card, "Baud rate", "Speed of the serial link. 9600 is the factory setting.", false, NULL);
-    s_seg_baud = seg_create(card, BAUD_MAP, 2, (uint32_t)s_ctx->baud_rate, baud_cb);
+    /* One row showing the speed; tap it to choose another in a list */
+    lv_obj_t *brow = make_row(card, "Baud rate", "Speed of the serial link", false, NULL);
+    obj_set_clickable(brow, true);
+    lv_obj_set_style_bg_opa(brow, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(brow, lv_color_hex(C_CARD_HI), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(brow, baud_cb, LV_EVENT_CLICKED, NULL);
+    s_lbl_baud_val = make_label(brow, BAUD_NAMES[s_ctx->baud_rate], s_font_body, C_ACCENT);
+    make_label(brow, LV_SYMBOL_RIGHT, s_font_small, C_MUTED);
     update_conn_labels();
 
     card = make_section(page, "SECURITY");
@@ -2130,6 +2230,7 @@ static void close_overlays(void) {
     picker_close();
     confirm_close();
     pin_close();
+    baud_dlg_close();
 }
 
 static void back_cb(lv_event_t *e) {
@@ -2301,7 +2402,8 @@ static void reset_widget_refs(void) {
     memset(s_rail_btn, 0, sizeof(s_rail_btn));
     s_header_led = s_header_status = s_header_spin = NULL;
     s_lbl_mode_desc = s_lbl_interval_desc = NULL;
-    s_seg_mode = s_seg_interval = s_seg_beep = s_seg_baud = NULL;
+    s_seg_mode = s_seg_interval = s_seg_beep = NULL;
+    s_lbl_baud_val = NULL;
     s_lbl_conn_sub = NULL;
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
     s_disp_scroller = NULL;
