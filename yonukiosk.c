@@ -677,6 +677,7 @@ static void saver_touch_cb(lv_event_t * e) {
 }
 
 static void saver_update(void) {
+    lv_obj_move_foreground(saver); /* stay above any message or dialog opened meanwhile */
     time_t now = time(NULL);
     struct tm lt;
     localtime_r(&now, &lt);
@@ -752,7 +753,7 @@ static void saver_timer_cb(lv_timer_t * t) {
     LV_UNUSED(t);
     if (saver) { saver_update(); return; }
     const scanner_config_ctx_t * c = &scanner_cfg_ctx;
-    if (!c->screensaver_enabled || scanner_config_is_open() || type_page) return; /* not over Settings, the PIN pad or typing */
+    if (!c->screensaver_enabled || type_page) return; /* not while typing a code; Settings is covered too */
     if (lv_display_get_inactive_time(lv_display_get_default()) >= c->screensaver_ms) saver_show();
 }
 
@@ -1052,8 +1053,8 @@ static void serial_lost(void) {
     reset_code_display();
 }
 
-/* Every few minutes: make sure the scanner still uses this app's settings (it may
- * have been changed with a setup barcode). Not while a touch-mode scan is running. */
+/* Every few minutes: pick up settings changed on the scanner with a setup barcode,
+ * so the app follows them. Not while a touch-mode scan is running. */
 #define SCANNER_CHECK_MS (5 * 60 * 1000)
 static void scanner_check_timer(lv_timer_t * t) {
     LV_UNUSED(t);
@@ -1384,5 +1385,5 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     lv_timer_create(link_monitor_timer, 1000, NULL);
     lv_timer_create(clock_timer_cb, 250, NULL);
     lv_timer_create(saver_timer_cb, 500, NULL);
-    lv_timer_create(scanner_check_timer, SCANNER_CHECK_MS, NULL); /* keep the scanner on these settings */    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
+    lv_timer_create(scanner_check_timer, SCANNER_CHECK_MS, NULL); /* follow setup barcodes scanned meanwhile */    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
 }

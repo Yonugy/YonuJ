@@ -573,7 +573,17 @@ static void toast_show(toast_kind_t kind, const char *fmt, ...) {
 
     make_label(s_toast, icons[kind], s_font_body, colors[kind]);
     lv_obj_t *l = make_label(s_toast, buf, s_font_body, C_TEXT);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    /* Too long for one line on this screen: wrap onto a second line instead of cutting it off */
+    lv_display_t *td = lv_display_get_default();
+    int32_t tw = td ? lv_display_get_horizontal_resolution(td) : 480;
+    lv_point_t icon_sz, text_sz;
+    lv_text_get_size(&icon_sz, icons[kind], s_font_body, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&text_sz, buf, s_font_body, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int32_t avail = tw * 9 / 10 - 2 * SC(16) - SC(4) - SC(10) - icon_sz.x;
+    if (text_sz.x > avail && avail > 0) {
+        lv_obj_set_width(l, avail);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    }
 
     lv_obj_add_event_cb(s_toast, toast_deleted_cb, LV_EVENT_DELETE, NULL);
 
@@ -615,6 +625,7 @@ static void apply_host_baud_rate(int fd, scanner_baud_rate_t baud) {
  * something. Only then may the serial filter hold bytes back while a reply is
  * incomplete; the rest of the time barcode bytes pass straight through. */
 static uint32_t s_expect_tick = 0;
+static uint32_t s_local_seq = 0;   /* counts setting changes made in this app */
 static bool s_expect_any = false;
 static void expect_reply(void) {
     s_expect_tick = lv_tick_get();
@@ -650,6 +661,13 @@ static bool send_param(uint8_t prefix, uint8_t param, uint8_t value, const char 
     vsnprintf(desc, sizeof(desc), fmt, ap);
     va_end(ap);
 
+    s_local_seq++; /* a check already under way must not undo this change */
+    if (!s_ctx || s_ctx->serial_fd < 0) {
+        /* Unplugged: the app's setting still changes, and goes to the scanner when it connects */
+        s_dirty = true;
+        toast_show(TOAST_OK, "%s. Sent when the scanner connects", desc);
+        return true;
+    }
     uint8_t frame[12];
     size_t n = scanner_ssi_build_param(prefix, param, value, frame, sizeof(frame));
     if (!scanner_send_raw_cmd(s_ctx, frame, n, desc)) return false;
@@ -680,12 +698,16 @@ size_t scanner_ssi_build_param(uint8_t prefix, uint8_t param, uint8_t value, uin
 
 
 /* =========================================================================
- *  Keeping the scanner on this app's settings
- *  The app's settings always win. A check asks the scanner for its values
- *  (SSI PARAM_REQUEST), then sends only the ones that differ. It runs when the
- *  scanner connects, when Settings opens, when a status chip is tapped and
- *  every few minutes (from the kiosk). A scanner that never answers a read
- *  gets every setting sent once, when it connects.
+ *  Keeping the scanner and this app on the same settings
+ *  A check asks the scanner for its values (SSI PARAM_REQUEST).
+ *  - When the scanner connects, the app's settings win: only the ones that
+ *    differ are sent (this also sends what was changed while it was unplugged).
+ *  - While it stays connected, the scanner wins: a value changed on the scanner
+ *    (a setup barcode was scanned) is copied into the app and shown in Settings.
+ *    The scanner doesn't say when it reads a setup barcode, so the app asks:
+ *    every few seconds while Settings is open, when it opens, when a status chip
+ *    is tapped and every few minutes from the kiosk.
+ *  A scanner that never answers a read gets every setting sent once, when it connects.
  * ========================================================================= */
 static const seg_setting_t *const ALL_SEGS[] = {
     &SET_MODE, &SET_INTERVAL, &SET_TIMEOUT, &SET_BREAK, &SET_SENS, &SET_STABLE, &SET_LIGHTING, &SET_AIMER
@@ -731,10 +753,13 @@ static bool s_any_pushed = false;
 static bool s_auto_paused = false;         /* scanner kept dropping off right after corrections: stop correcting */
 static int s_drop_streak = 0;              /* connects in a row that ended right after a correction */
 static bool s_sent_all_once = false;       /* "send everything" (no answer to reads) is done once per run */
+static bool s_quiet_check = false;         /* background check from Settings: no spinner, no log lines */
+static uint32_t s_check_seq = 0;           /* s_local_seq when the current check started */
+static lv_timer_t *s_adopt_redraw = NULL;  /* redraw Settings after values came from the scanner */
 static int rep_page(uint8_t prefix) { return prefix == 0 ? 0 : (prefix >= 0xF0 && prefix <= 0xF3) ? prefix - 0xF0 + 1 : -1; }
 
 static void log_bytes(const char *what, const uint8_t *b, size_t n) {
-    if (s_quiet_log) return;
+    if (s_quiet_log || (s_quiet_check && s_collecting)) return;
     SCANNER_LOG("[scanner] %s:", what);
     for (size_t i = 0; i < n; i++) SCANNER_LOG(" %02X", b[i]);
     SCANNER_LOG("\n");
@@ -888,11 +913,68 @@ static void push_differences(bool all) {
     }
 }
 
+static void field_set(size_t off, size_t size, int v);
+
+static void adopt_redraw_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    s_adopt_redraw = NULL;
+    if (!s_cfg_scr) return;
+    if (s_picker || s_confirm || s_pin || s_baud_dlg) { /* not under an open dialog: try again shortly */
+        s_adopt_redraw = lv_timer_create(adopt_redraw_cb, 500, NULL);
+        lv_timer_set_repeat_count(s_adopt_redraw, 1);
+        return;
+    }
+    build_screen(s_tabview ? (int)lv_tabview_get_tab_active(s_tabview) : 0); /* keeps the scroll position */
+}
+
+/* While connected the scanner wins: copy the values it reports that differ from
+ * the app's (a setup barcode was scanned) into the app. Values this app doesn't
+ * know are left as they are. */
+static void adopt_differences(void) {
+    if (s_check_seq != s_local_seq) return; /* changed here during the check: the reply is out of date */
+    wanted_t w[32];
+    int n = build_wanted(s_ctx, w, 32);
+    int changed = 0;
+    for (int i = 0; i < n; i++) {
+        int pg = rep_page(w[i].prefix);
+        int v = pg < 0 ? -1 : s_rep[pg][w[i].param];
+        if (v < 0 || v == (int16_t)w[i].value || !rep_understood(&w[i], v)) continue;
+        if (w[i].sw) {
+            field_set(w[i].sw->field_off, w[i].sw->field_size, v == w[i].sw->on_value);
+        } else if (w[i].seg) {
+            const seg_setting_t *st = w[i].seg;
+            for (int o = 0; o < st->count; o++) {
+                uint8_t pf = st->prefixes ? st->prefixes[o] : st->prefix;
+                uint8_t pm = st->params ? st->params[o] : st->param;
+                if (pf != w[i].prefix || pm != w[i].param) continue;
+                if (st->store_value) { field_set(st->field_off, st->field_size, v); break; }
+                if (st->values[o] == v) { field_set(st->field_off, st->field_size, o); break; }
+            }
+        } else if (w[i].param == 0x8C) {
+            for (int k = 0; k < 3; k++) if (BEEP_VAL[k] == v) s_ctx->buzzer_level = (uint8_t)(k + 1);
+        }
+        SCANNER_LOG("[scanner] changed on the scanner (setup barcode?): \"%s\" now %02X, the app follows\n",
+                    w[i].title, v);
+        changed++;
+    }
+    if (changed == 0) return;
+    scanner_config_save(s_ctx, SCANNER_CONFIG_FILE);
+    if (s_cfg_scr) {
+        toast_show(TOAST_OK, "Changed on the scanner: %d setting%s updated", changed, changed == 1 ? "" : "s");
+        if (!s_adopt_redraw) {
+            s_adopt_redraw = lv_timer_create(adopt_redraw_cb, 50, NULL);
+            lv_timer_set_repeat_count(s_adopt_redraw, 1);
+        }
+    }
+}
+
 static void sync_settle_cb(lv_timer_t *t) {
     LV_UNUSED(t);
     s_sync_refresh = NULL;
     s_collecting = false;
-    push_differences(false);
+    if (s_check_on_connect) push_differences(false); /* just connected: the app's settings win */
+    else adopt_differences();                        /* connected all along: the scanner wins */
+    s_quiet_check = false;
 }
 
 /* One complete, checksum-valid frame from the scanner */
@@ -992,6 +1074,7 @@ static void sync_timeout_cb(lv_timer_t *t) {
     if (s_sync != SYNC_WAITING) return;
     s_sync = SYNC_FAILED;
     s_collecting = false;
+    s_quiet_check = false;
     if (s_ever_replied) s_link = SCANNER_LINK_NO_RESPONSE; /* it used to answer: it's gone quiet */
     update_conn_labels();
     /* A scanner that has never answered a read may simply not support it: send it
@@ -1103,10 +1186,14 @@ scanner_sync_t scanner_config_sync_state(void) {
     }
 }
 
-static bool check_start(scanner_config_ctx_t *ctx, bool on_connect) {
+static bool check_start_ex(scanner_config_ctx_t *ctx, bool on_connect, bool quiet) {
     if (!ctx || ctx->serial_fd < 0) return false;
     if (s_push_timer) return true; /* still sending the last corrections */
+    /* A pending "app wins" check (just connected) isn't turned into a "scanner wins" one */
+    if (s_sync == SYNC_WAITING && s_check_on_connect && !on_connect) return true;
     s_check_on_connect = on_connect;
+    s_quiet_check = quiet;
+    s_check_seq = s_local_seq;
     memset(s_rep, 0xFF, sizeof(s_rep)); /* -1 = not reported */
     s_collecting = true;
     /* Wake the scanner first: it may be asleep between reads (manual, Appendix 6) */
@@ -1115,8 +1202,10 @@ static bool check_start(scanner_config_ctx_t *ctx, bool on_connect) {
     LV_UNUSED(w);
     tcdrain(ctx->serial_fd);
     usleep(50000);
+    s_quiet_log = quiet;
     send_request(ctx, SYNC_REQ_1, sizeof(SYNC_REQ_1));
     send_request(ctx, SYNC_REQ_2, sizeof(SYNC_REQ_2));
+    s_quiet_log = false;
 
     s_sync = SYNC_WAITING;
     s_sync_values = 0;
@@ -1127,8 +1216,23 @@ static bool check_start(scanner_config_ctx_t *ctx, bool on_connect) {
     return true;
 }
 
+static bool check_start(scanner_config_ctx_t *ctx, bool on_connect) {
+    return check_start_ex(ctx, on_connect, false);
+}
+
 bool scanner_config_check_scanner(scanner_config_ctx_t *ctx) {
     return check_start(ctx, false);
+}
+
+/* While Settings is open, look for changes made on the scanner every few seconds */
+#define SETTINGS_POLL_MS 3000
+static lv_timer_t *s_poll_timer = NULL;
+static void settings_poll_cb(lv_timer_t *t) {
+    LV_UNUSED(t);
+    if (!s_cfg_scr) { lv_timer_delete(s_poll_timer); s_poll_timer = NULL; return; }
+    if (!s_ctx || s_ctx->serial_fd < 0 || !s_ever_replied) return; /* nothing to ask, or it never answers */
+    if (s_sync == SYNC_WAITING || s_push_timer || s_picker || s_confirm || s_pin || s_baud_dlg) return;
+    check_start_ex(s_ctx, false, true);
 }
 
 /* =========================================================================
@@ -1829,7 +1933,7 @@ static void beep_cb(lv_event_t *e) {
 static void update_conn_labels(void) {
     bool ok = s_ctx && s_ctx->serial_fd >= 0;
     bool silent = ok && s_link == SCANNER_LINK_NO_RESPONSE;
-    bool checking = ok && s_sync == SYNC_WAITING;
+    bool checking = ok && s_sync == SYNC_WAITING && !s_quiet_check;
     if (s_header_led) {
         lv_led_set_color(s_header_led, lv_color_hex(!ok ? C_ERR : silent ? C_WARN : C_OK));
         lv_led_on(s_header_led);
@@ -1905,6 +2009,10 @@ static void baud_dlg_btn_cb(lv_event_t *e) {
 static void baud_cb(lv_event_t *e) {
     LV_UNUSED(e);
     if (s_baud_dlg) return;
+    if (!s_ctx || s_ctx->serial_fd < 0) { /* both ends must change together */
+        toast_show(TOAST_ERR, "Connect the scanner to change its baud rate");
+        return;
+    }
     s_baud_sel = (int)s_ctx->baud_rate;
     lv_display_t *disp = lv_display_get_default();
     int32_t w = lv_display_get_horizontal_resolution(disp), h = lv_display_get_vertical_resolution(disp);
@@ -2041,6 +2149,10 @@ static void apply_display_defaults(void) {
 
 static void factory_btn_cb(lv_event_t *e) {
     LV_UNUSED(e);
+    if (!s_ctx || s_ctx->serial_fd < 0) {
+        toast_show(TOAST_ERR, "Connect the scanner to reset it");
+        return;
+    }
     confirm_show("Factory reset?",
                  "All scanner settings go back to factory values (continuous mode, 9600 baud). "
                  "Display settings are not changed.",
@@ -3131,6 +3243,7 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
     } else {
         s_sync = SYNC_IDLE;
         s_collecting = false;
+        s_quiet_check = false;
         /* Dropped off within 10 s of a correction: the scanner probably restarts when
          * it gets one of these settings. Stop correcting so it can't loop. */
         if (s_any_pushed && lv_tick_elaps(s_last_push_tick) < 3000 && s_ctx &&
@@ -3169,7 +3282,8 @@ void scanner_config_set_serial_fd(scanner_config_ctx_t *ctx, int serial_fd) {
 static void open_settings_now(void) {
     s_dirty = false;
     build_screen(0);
-    scanner_config_check_scanner(s_ctx); /* make sure the scanner matches what is shown */
+    scanner_config_check_scanner(s_ctx); /* show what the scanner uses now */
+    if (!s_poll_timer) s_poll_timer = lv_timer_create(settings_poll_cb, SETTINGS_POLL_MS, NULL);
     lv_screen_load_anim(s_cfg_scr, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
 }
 
