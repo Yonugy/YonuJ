@@ -38,8 +38,8 @@
  *   -- what one card has out right now
  *   SELECT code FROM "transaction" WHERE card_out = '0012345678' AND check_in_ms IS NULL;
  *
- * The card columns are created with a new database: delete an older scans.db
- * (made before the card reader) so it is created again with them.
+ * A scans.db made before the card reader is kept: the card columns are added
+ * when it is opened, and older rows have no card (NULL).
  *
  * Build: sudo apt install libsqlite3-dev, then link with sqlite3.
  */

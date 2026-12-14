@@ -18,8 +18,6 @@
 #include "scanner_config.h"
 #include "scan_log.h"
 
-#include "assets/scroll_up_qr.h"
-#include "assets/scroll_down_qr.h"
 #include "clock_font.h"   /* big sharp digits for the screen saver clock */
 
 // UI Widgets for Full-Screen Layout (1920x1080)
@@ -118,9 +116,6 @@ static int tty_fd = -1;
 static scanner_config_ctx_t scanner_cfg_ctx;
 static bool touch_mode(void) { return scanner_cfg_ctx.read_mode == SCANNER_MODE_HOST; }
 // static const char *MAIN_CFG_BTN_MAP[] = { LV_SYMBOL_SETTINGS " CFG", NULL };
-
-#define BARCODE_SCROLL_UP   "CMD_SCROLL_UP"
-#define BARCODE_SCROLL_DOWN "CMD_SCROLL_DOWN"
 
 // Scanner Mode Definition
 typedef enum {
@@ -1634,23 +1629,7 @@ void cleanup_tty_graphics(void) {
 // static void process_scanned_barcode(const char * barcode_text) {
 //     if(strlen(barcode_text) == 0) return;
 
-//     // 1. Check for Special Scroll Commands
-//     if(strcmp(barcode_text, BARCODE_SCROLL_UP) == 0) {
-//         if(lv_obj_get_scroll_y(table_log) <= 0) {
-//             lv_label_set_text(lbl_status, "Already at the top!");
-//         } else {
-//             lv_obj_scroll_by(table_log, 0, 200, LV_ANIM_ON);
-//             lv_label_set_text(lbl_status, "Command: Scrolled Up");
-//         }
-//         return;
-//     }
-//     else if(strcmp(barcode_text, BARCODE_SCROLL_DOWN) == 0) {
-//         lv_obj_scroll_by(table_log, 0, -200, LV_ANIM_ON);
-//         lv_label_set_text(lbl_status, "Command: Scrolled Down");
-//         return;
-//     }
-
-//     // 2. Standard Check-In / Check-Out Logic
+//     // Standard Check-In / Check-Out Logic
 //     time_t now = time(NULL);
 //     struct tm * tinfo = localtime(&now);
 //     char time_buf[16];

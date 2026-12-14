@@ -63,6 +63,24 @@ static bool prepare(sqlite3_stmt **st, const char *sql) {
     return true;
 }
 
+/* A database made by an older version lacks newer columns: add them, old rows keep NULL */
+static bool add_column_if_missing(const char *table, const char *column, const char *type) {
+    char sql[160];
+    snprintf(sql, sizeof(sql), "SELECT 1 FROM pragma_table_info('%s') WHERE name = '%s';", table, column);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+        SCANNER_LOG("[scan_log] can't read columns of %s: %s\n", table, sqlite3_errmsg(s_db));
+        return false;
+    }
+    bool have = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    if (have) return true;
+    snprintf(sql, sizeof(sql), "ALTER TABLE \"%s\" ADD COLUMN %s %s;", table, column, type);
+    if (!exec_sql(sql)) return false;
+    SCANNER_LOG("[scan_log] added column %s.%s\n", table, column);
+    return true;
+}
+
 bool scan_log_open(const char *path) {
     if (s_db) return true;
     if (!path) path = SCAN_LOG_FILE;
@@ -100,7 +118,11 @@ bool scan_log_open(const char *path) {
                        " card_out     TEXT,"
                        " card_in      TEXT);") &&
               /* fast lookup of the item that is out for a code */
-              exec_sql("CREATE INDEX IF NOT EXISTS transaction_open ON \"transaction\"(code) WHERE check_in_ms IS NULL;");
+              exec_sql("CREATE INDEX IF NOT EXISTS transaction_open ON \"transaction\"(code) WHERE check_in_ms IS NULL;") &&
+              /* card columns came with the card reader */
+              add_column_if_missing("scan", "card", "TEXT") &&
+              add_column_if_missing("transaction", "card_out", "TEXT") &&
+              add_column_if_missing("transaction", "card_in", "TEXT");
 
     ok = ok &&
          prepare(&s_find_open, "SELECT id, check_out_ms FROM \"transaction\" WHERE code = ? AND check_in_ms IS NULL"
