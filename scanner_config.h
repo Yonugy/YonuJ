@@ -143,6 +143,15 @@ typedef struct scanner_config_ctx_s {
     bool               screensaver_enabled;       /* show a drifting clock after a while idle */
     uint32_t           screensaver_ms;            /* idle time before it starts */
 
+    /* Card reader (an RFID reader that acts as a USB keyboard): tap a card, then
+     * scan the items you take or return */
+    bool               card_reader_enabled;       /* on: a card must be tapped before items are scanned */
+    uint8_t            visit_s;                   /* a visit ends after this long without a scan */
+    /* Filled in by the kiosk, shown in Settings */
+    bool               card_reader_found;
+    char               card_reader_name[64];
+    char               last_card[40];
+
     /* Settings screen sizing */
     float   ui_scale;             /* 0 = automatic from resolution; or a fixed scale, e.g. 2.0f */
     uint8_t settings_scale_pct;   /* user size choice for both screens: 85 (S), 100 (M),
@@ -152,6 +161,12 @@ typedef struct scanner_config_ctx_s {
     scanner_config_cb_t on_style_changed;
     void               *user_data;
 } scanner_config_ctx_t;
+
+/* The card reader is found by this text in its input device name (any case).
+ * Override with -DCARD_READER_NAME=... */
+#ifndef CARD_READER_NAME
+#define CARD_READER_NAME "RFIDeas"
+#endif
 
 /* Fill ctx with defaults, then load SCANNER_CONFIG_FILE if it exists. */
 void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd);
@@ -166,6 +181,10 @@ bool scanner_config_is_open(void);
 /* Call from your scan handler. While settings are open, the code is shown as a
  * toast, so changes can be tested without leaving the screen. */
 void scanner_config_notify_scan(const char *barcode);
+/* Call when a card is read (shown in Settings while open) and when the card
+ * reader is found or lost (ctx->card_reader_found / card_reader_name changed). */
+void scanner_config_notify_card(const char *card);
+void scanner_config_card_reader_changed(void);
 
 /* Largest enabled Montserrat font that is <= px (or the smallest one enabled). */
 const lv_font_t *scanner_config_get_font(uint8_t px);

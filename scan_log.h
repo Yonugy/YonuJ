@@ -17,11 +17,14 @@
  *   check_out_ms  INTEGER  when it was checked out
  *   check_in_ms   INTEGER  when it came back, NULL while it is still out
  *   duration_s    INTEGER  seconds it was out, NULL while it is still out
+ *   card_out      TEXT     card that checked it out (NULL without the card reader)
+ *   card_in       TEXT     card that checked it in (any card can return an item)
  *
  * Table "scan": every counted scan
  *   id, code
  *   unix_ms       INTEGER  time of the scan
  *   action        TEXT     'OUT' or 'IN'
+ *   card          TEXT     card tapped for this scan (NULL without the card reader)
  * A code scanned again too soon (SCAN_REPEAT_GUARD_MS) is only shown on screen,
  * not saved.
  *
@@ -32,6 +35,11 @@
  *   -- finished loans, newest first
  *   SELECT code, check_out_ms, check_in_ms, duration_s FROM "transaction"
  *    WHERE check_in_ms IS NOT NULL ORDER BY id DESC;
+ *   -- what one card has out right now
+ *   SELECT code FROM "transaction" WHERE card_out = '0012345678' AND check_in_ms IS NULL;
+ *
+ * The card columns are created with a new database: delete an older scans.db
+ * (made before the card reader) so it is created again with them.
  *
  * Build: sudo apt install libsqlite3-dev, then link with sqlite3.
  */
@@ -74,8 +82,9 @@ typedef struct {
  * works while the app runs, but nothing is saved. */
 bool scan_log_open(const char *path);
 
-/* Record a scan: checks the code in or out and fills *result. */
-bool scan_log_record(const char *code, scan_result_t *result);
+/* Record a scan: checks the code in or out and fills *result.
+ * card: the card tapped for it, or NULL/"" without the card reader. */
+bool scan_log_record(const char *code, const char *card, scan_result_t *result);
 
 void scan_log_close(void);
 

@@ -88,23 +88,26 @@ bool scan_log_open(const char *path) {
                        " id         INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code       TEXT    NOT NULL,"
                        " unix_ms    INTEGER NOT NULL,"
-                       " action     TEXT);") &&
+                       " action     TEXT,"
+                       " card       TEXT);") &&
               exec_sql("CREATE INDEX IF NOT EXISTS scan_by_time ON scan(unix_ms);") &&
               exec_sql("CREATE TABLE IF NOT EXISTS \"transaction\" ("
                        " id           INTEGER PRIMARY KEY AUTOINCREMENT,"
                        " code         TEXT    NOT NULL,"
                        " check_out_ms INTEGER NOT NULL,"
                        " check_in_ms  INTEGER,"
-                       " duration_s   INTEGER);") &&
+                       " duration_s   INTEGER,"
+                       " card_out     TEXT,"
+                       " card_in      TEXT);") &&
               /* fast lookup of the item that is out for a code */
               exec_sql("CREATE INDEX IF NOT EXISTS transaction_open ON \"transaction\"(code) WHERE check_in_ms IS NULL;");
 
     ok = ok &&
          prepare(&s_find_open, "SELECT id, check_out_ms FROM \"transaction\" WHERE code = ? AND check_in_ms IS NULL"
                                " ORDER BY id DESC LIMIT 1;") &&
-         prepare(&s_check_out, "INSERT INTO \"transaction\" (code, check_out_ms) VALUES (?, ?);") &&
-         prepare(&s_check_in, "UPDATE \"transaction\" SET check_in_ms = ?, duration_s = ? WHERE id = ?;") &&
-         prepare(&s_scan, "INSERT INTO scan (code, unix_ms, action) VALUES (?, ?, ?);");
+         prepare(&s_check_out, "INSERT INTO \"transaction\" (code, check_out_ms, card_out) VALUES (?, ?, ?);") &&
+         prepare(&s_check_in, "UPDATE \"transaction\" SET check_in_ms = ?, duration_s = ?, card_in = ? WHERE id = ?;") &&
+         prepare(&s_scan, "INSERT INTO scan (code, unix_ms, action, card) VALUES (?, ?, ?, ?);");
     if (!ok) {
         scan_log_close();
         return false;
@@ -140,7 +143,13 @@ static void record_in_memory(const char *code, long long ms, scan_result_t *r) {
     r->out_ms = ms;
 }
 
-static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
+/* NULL or "" (no card reader in use) is stored as NULL */
+static void bind_card(sqlite3_stmt *st, int col, const char *card) {
+    if (card && card[0]) sqlite3_bind_text(st, col, card, -1, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(st, col);
+}
+
+static bool record_in_db(const char *code, const char *card, long long ms, scan_result_t *r) {
     if (!exec_sql("BEGIN IMMEDIATE;")) return false;
     bool ok = true;
 
@@ -155,7 +164,8 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
         sqlite3_reset(s_check_in);
         sqlite3_bind_int64(s_check_in, 1, ms);
         sqlite3_bind_int64(s_check_in, 2, (ms - r->out_ms) / 1000);
-        sqlite3_bind_int64(s_check_in, 3, id);
+        bind_card(s_check_in, 3, card);
+        sqlite3_bind_int64(s_check_in, 4, id);
         ok = sqlite3_step(s_check_in) == SQLITE_DONE;
     } else if (rc == SQLITE_DONE) { /* in stock: check it out */
         r->action = SCAN_ACTION_CHECK_OUT;
@@ -163,6 +173,7 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
         sqlite3_reset(s_check_out);
         sqlite3_bind_text(s_check_out, 1, code, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(s_check_out, 2, ms);
+        bind_card(s_check_out, 3, card);
         ok = sqlite3_step(s_check_out) == SQLITE_DONE;
     } else {
         ok = false;
@@ -173,6 +184,7 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
         sqlite3_bind_text(s_scan, 1, code, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(s_scan, 2, ms);
         sqlite3_bind_text(s_scan, 3, action_text(r->action), -1, SQLITE_STATIC);
+        bind_card(s_scan, 4, card);
         ok = sqlite3_step(s_scan) == SQLITE_DONE;
     }
     if (ok) ok = exec_sql("COMMIT;");
@@ -183,7 +195,7 @@ static bool record_in_db(const char *code, long long ms, scan_result_t *r) {
     return ok;
 }
 
-bool scan_log_record(const char *code, scan_result_t *result) {
+bool scan_log_record(const char *code, const char *card, scan_result_t *result) {
     scan_result_t r;
     memset(&r, 0, sizeof(r));
     if (!code || !code[0]) return false;
@@ -199,7 +211,7 @@ bool scan_log_record(const char *code, scan_result_t *result) {
         return true;
     }
 
-    if (s_db && record_in_db(code, ms, &r)) {
+    if (s_db && record_in_db(code, card, ms, &r)) {
         r.saved = true;
     } else {
         record_in_memory(code, ms, &r);

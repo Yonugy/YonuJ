@@ -12,6 +12,9 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <linux/input.h>
 #include "scanner_config.h"
 #include "scan_log.h"
 
@@ -56,6 +59,37 @@ static bool last_scan_missed = false; /* touch mode: the last scan timed out wit
 static lv_obj_t * status_spin;      /* rotating icon shown while checking */
 static lv_timer_t * scan_timeout_timer = NULL;
 
+/* ---- Card reader visits (see "Card reader" further down) ----
+ * With the card reader on, a visit starts with a card tap; the items scanned
+ * during it are checked out to (or returned by) that card. */
+#define VISIT_MAX 40
+typedef enum { ROW_OUT, ROW_IN, ROW_ALREADY, ROW_REPEAT } visit_row_kind_t;
+typedef struct {
+    char code[48];
+    visit_row_kind_t kind;
+    long long out_ms, in_ms;
+    bool saved;
+} visit_row_t;
+static int card_fd = -1;                /* the card reader's input device, -1 = not found */
+static bool visit_active = false;
+static char visit_card[40];
+static visit_row_t visit_rows[VISIT_MAX]; /* oldest first */
+static int visit_n = 0, visit_outs = 0, visit_ins = 0;
+static uint32_t visit_last_tick = 0;      /* last scan: the visit ends visit_s after it */
+static bool summary_shown = false;        /* "ALL DONE" after a visit */
+static bool card_first = false;           /* an item was scanned before a card was tapped */
+static char card_first_code[48];
+static int32_t card_text_dp = 0;          /* size of the big line between visits (0 = default) */
+static lv_obj_t * card_icon = NULL;       /* card picture above "TAP YOUR CARD" */
+static lv_obj_t * visit_view = NULL;      /* the visit: who, list, buttons, countdown */
+static lv_obj_t * visit_icon, * visit_who, * visit_sub, * visit_list, * visit_bar, * visit_left;
+static lv_obj_t * visit_type_btn, * visit_done_btn;
+static lv_obj_t * type_btn;               /* "Can't scan? Type the code" (see below) */
+static void visit_apply_style(void);
+static int32_t card_pad = 0, card_pad_btn = 0; /* card bottom padding without / with the type button */
+static void visit_render(void);
+static void set_card_icon_color(lv_obj_t * icon, uint32_t col);
+
 /* Status colours: pastel on dark themes, deeper shades on light themes so they stay readable */
 #define COLOR_OK   (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0x15803D : 0xA6E3A1)
 #define COLOR_ERR  (scanner_config_is_light_theme(&scanner_cfg_ctx) ? 0xDC2626 : 0xF38BA8)
@@ -67,10 +101,12 @@ static lv_timer_t * scan_timeout_timer = NULL;
 #define kiosk_set_hidden(o, en)        lv_obj_set_hidden((o), (en))
 #define kiosk_set_clickable(o, en)     lv_obj_set_clickable((o), (en))
 #define kiosk_set_ignore_layout(o, en) lv_obj_set_ignore_layout((o), (en))
+#define kiosk_is_hidden(o)             lv_obj_is_hidden(o)
 #else
 #define kiosk_set_hidden(o, en)        ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_HIDDEN) : lv_obj_remove_flag((o), LV_OBJ_FLAG_HIDDEN))
 #define kiosk_set_clickable(o, en)     ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_CLICKABLE) : lv_obj_remove_flag((o), LV_OBJ_FLAG_CLICKABLE))
 #define kiosk_set_ignore_layout(o, en) ((en) ? lv_obj_add_flag((o), LV_OBJ_FLAG_IGNORE_LAYOUT) : lv_obj_remove_flag((o), LV_OBJ_FLAG_IGNORE_LAYOUT))
+#define kiosk_is_hidden(o)             lv_obj_has_flag((o), LV_OBJ_FLAG_HIDDEN)
 #endif
 
 // Serial Communication Variables
@@ -127,10 +163,11 @@ static void fit_code_font(void) {
     /* leave room for caption + hint (+ the duration line on check-out) */
     bool detail = detail_visible;
     int32_t max_h = lv_obj_get_content_height(card_code) - (detail ? K(150) : K(96));
+    if (card_icon && !kiosk_is_hidden(card_icon)) max_h -= lv_obj_get_height(card_icon) + K(16);
     if (max_h < K(24)) max_h = K(24);
     uint8_t size_dp = scanner_cfg_ctx.ui_style.text_size_px;
     int32_t want = size_dp ? K(size_dp) : 10000;                 /* 0 = Auto: biggest that fits */
-    if (kiosk_state != KIOSK_SCANNED) want = LV_MIN(want, K(28)); /* placeholder text stays modest */
+    if (kiosk_state != KIOSK_SCANNED) want = LV_MIN(want, K(card_text_dp ? card_text_dp : 28)); /* placeholder text stays modest */
 
     const char * txt = lv_label_get_text(lbl_code);
     const lv_font_t * font = scanner_config_fit_font(txt, LV_MIN(want, 255), max_w, max_h);
@@ -224,6 +261,10 @@ static void render_state(void) {
     uint32_t caption_hex = st->accent_color_hex;
     uint32_t border_hex = st->accent_color_hex;
     lv_opa_t code_opa = LV_OPA_50;
+    bool cards = scanner_cfg_ctx.card_reader_enabled;
+    bool in_visit = cards && visit_active;
+    bool card_wait = false;                 /* between visits: the card picture is shown */
+    card_text_dp = 0;
 
     bool show_detail = false;
     switch (kiosk_state) {
@@ -278,7 +319,37 @@ static void render_state(void) {
             break;
         case KIOSK_IDLE:
         default:
-            if (touch_mode()) {
+            if (cards) {                     /* card reader: a visit starts with a card */
+                card_wait = true;
+                code_opa = LV_OPA_COVER;
+                card_text_dp = 44;
+                if (summary_shown) {
+                    bool any = visit_outs + visit_ins > 0;
+                    lv_label_set_text(lbl_caption, any ? LV_SYMBOL_OK "  ALL DONE" : "VISIT ENDED");
+                    if (!any) lv_label_set_text(lbl_code, "Nothing scanned");
+                    else if (visit_ins == 0) lv_label_set_text_fmt(lbl_code, "%d out", visit_outs);
+                    else if (visit_outs == 0) lv_label_set_text_fmt(lbl_code, "%d in", visit_ins);
+                    else lv_label_set_text_fmt(lbl_code, "%d out, %d in", visit_outs, visit_ins);
+                    lv_label_set_text_fmt(lbl_hint, "Card %s. Tap a card to start again.", visit_card);
+                    caption_hex = border_hex = COLOR_OK;
+                    card_text_dp = 56;
+                } else if (card_first) {
+                    lv_label_set_text(lbl_caption, "CARD FIRST");
+                    lv_label_set_text(lbl_code, "Tap your card first");
+                    lv_label_set_text_fmt(lbl_hint, "%s was not recorded. Tap your card, then scan it again.",
+                                          card_first_code);
+                    caption_hex = border_hex = COLOR_IN;
+                } else if (card_fd < 0) {
+                    lv_label_set_text(lbl_caption, "CARD READER NOT FOUND");
+                    lv_label_set_text(lbl_code, "No card reader");
+                    lv_label_set_text(lbl_hint, "Plug in the card reader. It is found by itself.");
+                    caption_hex = border_hex = COLOR_ERR;
+                } else {
+                    lv_label_set_text(lbl_caption, "TAP YOUR CARD");
+                    lv_label_set_text(lbl_code, "Tap your card");
+                    lv_label_set_text(lbl_hint, "Then scan the items you take or return");
+                }
+            } else if (touch_mode()) {
                 lv_label_set_text(lbl_caption, "TAP TO SCAN");
                 lv_label_set_text(lbl_code, "Tap here to start scanning");
                 lv_label_set_text(lbl_hint, last_scan_missed ? "No code was read. Tap to try again."
@@ -297,8 +368,21 @@ static void render_state(void) {
     lv_obj_set_style_text_opa(lbl_code, code_opa, 0);
     lv_obj_set_style_text_color(lbl_hint, lv_color_hex(st->text_color_hex), 0);
     lv_obj_set_style_text_opa(lbl_hint, LV_OPA_60, 0);
-    kiosk_set_hidden(lbl_detail, !show_detail);
+    kiosk_set_hidden(lbl_detail, !show_detail || in_visit);
     detail_visible = show_detail;
+
+    /* Card reader: the visit view replaces the labels; the type button lives in it */
+    kiosk_set_hidden(lbl_caption, in_visit);
+    kiosk_set_hidden(lbl_code, in_visit);
+    kiosk_set_hidden(lbl_hint, in_visit);
+    if (card_icon) {
+        kiosk_set_hidden(card_icon, !card_wait || in_visit);
+        set_card_icon_color(card_icon, caption_hex);
+    }
+    if (type_btn) kiosk_set_hidden(type_btn, cards);
+    lv_obj_set_style_pad_bottom(card_code, cards ? card_pad : card_pad_btn, 0);
+    if (visit_view) kiosk_set_hidden(visit_view, !in_visit);
+    if (in_visit) visit_render();
 
     bool online = serial_fd >= 0 && !scanner_silent;
     lv_led_set_color(status_led, lv_color_hex(online ? COLOR_OK : COLOR_ERR));
@@ -306,9 +390,13 @@ static void render_state(void) {
     kiosk_set_hidden(status_spin, !checking_link);
     /* Short words on narrow screens, so the title and clock keep their room */
     bool narrow_hdr = (float)lv_display_get_horizontal_resolution(lv_display_get_default()) / ui_k < 600.0f;
+    bool no_reader = cards && card_fd < 0;
+    if (online && no_reader) lv_led_set_color(status_led, lv_color_hex(COLOR_ERR));
     const char * status = checking_link ? "Checking..."
                           : serial_fd < 0 ? (narrow_hdr ? "Disconnected" : "Scanner disconnected")
-                          : scanner_silent ? "No response" : (narrow_hdr ? "Ready" : "Scanner ready");
+                          : scanner_silent ? "No response"
+                          : no_reader ? (narrow_hdr ? "No reader" : "No card reader")
+                          : (narrow_hdr ? "Ready" : (cards ? "Ready" : "Scanner ready"));
     if (strcmp(lv_label_get_text(lbl_status), status) != 0) {
         lv_label_set_text(lbl_status, status);
         fit_header(); /* the chip changed width */
@@ -332,7 +420,6 @@ static void render_state(void) {
     fit_code_font();
 }
 
-static lv_obj_t * type_btn;               /* "Can't scan? Type the code" (see below) */
 static uint32_t type_key_color(void);
 
 static void yonukiosk_apply_display_config(void) {
@@ -355,6 +442,7 @@ static void yonukiosk_apply_display_config(void) {
     }
     lv_obj_set_style_bg_color(hold_bar, lv_color_hex(st->text_color_hex), LV_PART_MAIN);
     lv_obj_set_style_bg_color(hold_bar, lv_color_hex(COLOR_OK), LV_PART_INDICATOR);
+    visit_apply_style();
     render_state();
 }
 
@@ -753,8 +841,556 @@ static void saver_timer_cb(lv_timer_t * t) {
     LV_UNUSED(t);
     if (saver) { saver_update(); return; }
     const scanner_config_ctx_t * c = &scanner_cfg_ctx;
-    if (!c->screensaver_enabled || type_page) return; /* not while typing a code; Settings is covered too */
+    if (!c->screensaver_enabled || type_page || visit_active) return; /* not while typing or during a visit */
     if (lv_display_get_inactive_time(lv_display_get_default()) >= c->screensaver_ms) saver_show();
+}
+
+
+/* =========================================================================
+ *  Card reader
+ *  An RFID reader that works as a USB keyboard (CARD_READER_NAME): it "types"
+ *  the card number and Enter. The app reads it straight from /dev/input and
+ *  grabs it, so the number goes nowhere else. Found by name, so the event
+ *  number may change between boots.
+ *  Visit: tap a card, then scan items. An item that is in is checked out to the
+ *  card; an item that is out is checked back in, whoever has it. The visit ends
+ *  with Done, after visit_s without a scan, or when another card is tapped.
+ * ========================================================================= */
+static char card_buf[40];
+static int card_len = 0;
+static uint32_t card_key_tick = 0, card_try_tick = 0;
+static lv_timer_t * card_msg_timer = NULL;  /* clears "CARD FIRST" / "ALL DONE" */
+
+static bool name_has(const char * name, const char * part) {
+    size_t n = strlen(part);
+    for (; *name; name++) {
+        size_t i = 0;
+        while (i < n && name[i] && tolower((unsigned char)name[i]) == tolower((unsigned char)part[i])) i++;
+        if (i == n) return true;
+    }
+    return n == 0;
+}
+
+#define KC_BIT(arr, bit) ((arr[(bit) / (8 * sizeof(long))] >> ((bit) % (8 * sizeof(long)))) & 1UL)
+
+static void card_reader_open(void) {
+    char path[64] = "", name[64] = "";
+    const char * forced = getenv("YONUKIOSK_CARD_DEVICE"); /* a fixed device path, e.g. for testing */
+    if (forced && forced[0]) {
+        if (access(forced, F_OK) != 0) return;
+        snprintf(path, sizeof(path), "%s", forced);
+        snprintf(name, sizeof(name), "%s", forced);
+    } else {
+        DIR * d = opendir("/dev/input");
+        if (!d) return;
+        int best = -1;
+        struct dirent * e;
+        while ((e = readdir(d)) != NULL) {
+            int num;
+            if (sscanf(e->d_name, "event%d", &num) != 1) continue;
+            char p2[64], n2[64] = "";
+            snprintf(p2, sizeof(p2), "/dev/input/event%d", num);
+            int fd = open(p2, O_RDONLY | O_NONBLOCK);
+            if (fd < 0) continue;
+            ioctl(fd, EVIOCGNAME(sizeof(n2) - 1), n2);
+            unsigned long key[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = { 0 };
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key)), key);
+            close(fd);
+            /* the reader can show up as several devices: take the one that types digits */
+            if (!name_has(n2, CARD_READER_NAME) || !KC_BIT(key, KEY_1)) continue;
+            if (best < 0 || num < best) {
+                best = num;
+                snprintf(path, sizeof(path), "%s", p2);
+                snprintf(name, sizeof(name), "%s", n2);
+            }
+        }
+        closedir(d);
+        if (!path[0]) return;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return;
+    ioctl(fd, EVIOCGRAB, 1);                  /* card numbers go only to this app */
+    card_fd = fd;
+    card_len = 0;
+    scanner_cfg_ctx.card_reader_found = true;
+    snprintf(scanner_cfg_ctx.card_reader_name, sizeof(scanner_cfg_ctx.card_reader_name), "%s", name);
+    SCANNER_LOG("[card] reader found: %s (%s)\n", name, path);
+    scanner_config_card_reader_changed();
+    render_state();
+}
+
+static void card_reader_close(void) {
+    if (card_fd < 0) return;
+    ioctl(card_fd, EVIOCGRAB, 0);
+    close(card_fd);
+    card_fd = -1;
+    card_len = 0;
+    scanner_cfg_ctx.card_reader_found = false;
+    SCANNER_LOG("[card] reader gone\n");
+    scanner_config_card_reader_changed();
+    render_state();
+}
+
+static char card_key_char(int code) {
+    static const struct { int code; char c; } MAP[] = {
+        { KEY_1, '1' }, { KEY_2, '2' }, { KEY_3, '3' }, { KEY_4, '4' }, { KEY_5, '5' },
+        { KEY_6, '6' }, { KEY_7, '7' }, { KEY_8, '8' }, { KEY_9, '9' }, { KEY_0, '0' },
+        { KEY_KP1, '1' }, { KEY_KP2, '2' }, { KEY_KP3, '3' }, { KEY_KP4, '4' }, { KEY_KP5, '5' },
+        { KEY_KP6, '6' }, { KEY_KP7, '7' }, { KEY_KP8, '8' }, { KEY_KP9, '9' }, { KEY_KP0, '0' },
+        { KEY_A, 'A' }, { KEY_B, 'B' }, { KEY_C, 'C' }, { KEY_D, 'D' }, { KEY_E, 'E' }, { KEY_F, 'F' },
+        { KEY_G, 'G' }, { KEY_H, 'H' }, { KEY_I, 'I' }, { KEY_J, 'J' }, { KEY_K, 'K' }, { KEY_L, 'L' },
+        { KEY_M, 'M' }, { KEY_N, 'N' }, { KEY_O, 'O' }, { KEY_P, 'P' }, { KEY_Q, 'Q' }, { KEY_R, 'R' },
+        { KEY_S, 'S' }, { KEY_T, 'T' }, { KEY_U, 'U' }, { KEY_V, 'V' }, { KEY_W, 'W' }, { KEY_X, 'X' },
+        { KEY_Y, 'Y' }, { KEY_Z, 'Z' },
+    };
+    for (size_t i = 0; i < sizeof(MAP) / sizeof(MAP[0]); i++) if (MAP[i].code == code) return MAP[i].c;
+    return 0;
+}
+
+static void card_tapped(const char * card);
+static void visit_end(bool summary);
+
+static void card_done(void) {
+    if (card_len == 0) return;
+    card_buf[card_len] = '\0';
+    card_len = 0;
+    card_tapped(card_buf);
+}
+
+/* Every 20 ms: read key presses from the reader; look for it every 2 s while missing */
+static void card_poll_timer(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (!scanner_cfg_ctx.card_reader_enabled) {   /* switched off in Settings */
+        visit_end(false);
+        card_reader_close();
+        return;
+    }
+    if (card_fd < 0) {
+        if (card_try_tick != 0 && lv_tick_elaps(card_try_tick) < 2000) return;
+        card_try_tick = lv_tick_get();
+        card_reader_open();
+        return;
+    }
+    struct input_event ev[32];
+    for (;;) {
+        ssize_t n = read(card_fd, ev, sizeof(ev));
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+        if (n <= 0) { card_reader_close(); return; }  /* unplugged */
+        for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
+            if (ev[i].type != EV_KEY || ev[i].value != 1) continue; /* key presses only */
+            if (ev[i].code == KEY_ENTER || ev[i].code == KEY_KPENTER) { card_done(); continue; }
+            char c = card_key_char(ev[i].code);
+            if (c && card_len < (int)sizeof(card_buf) - 1) card_buf[card_len++] = c;
+            card_key_tick = lv_tick_get();
+        }
+    }
+    /* A reader set up to send no Enter: the number ends when the keys stop */
+    if (card_len > 0 && lv_tick_elaps(card_key_tick) > 300) card_done();
+}
+
+/* ---- Visit screen ---- */
+static void set_card_icon_color(lv_obj_t * icon, uint32_t col) {
+    if (!icon) return;
+    lv_obj_set_style_border_color(icon, lv_color_hex(col), 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(icon); i++) {
+        lv_obj_t * c = lv_obj_get_child(icon, (int32_t)i);
+        if (lv_obj_check_type(c, &lv_label_class)) lv_obj_set_style_text_color(c, lv_color_hex(col), 0);
+        else lv_obj_set_style_bg_color(c, lv_color_hex(col), 0);
+    }
+}
+
+/* A card drawn with shapes: outline, chip, stripe and (if big enough) contactless waves */
+static lv_obj_t * make_card_icon(lv_obj_t * parent, int32_t w) {
+    lv_obj_t * c = lv_obj_create(parent);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_size(c, w, w * 63 / 100);
+    lv_obj_set_scrollable(c, false);
+    lv_obj_set_style_radius(c, w / 12, 0);
+    lv_obj_set_style_border_width(c, LV_MAX(2, w / 40), 0);
+    lv_obj_t * chip = lv_obj_create(c);
+    lv_obj_remove_style_all(chip);
+    lv_obj_set_size(chip, w / 5, w / 6);
+    lv_obj_set_style_radius(chip, LV_MAX(2, w / 30), 0);
+    lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
+    lv_obj_align(chip, LV_ALIGN_LEFT_MID, w / 7, -w / 20);
+    lv_obj_t * ln = lv_obj_create(c);
+    lv_obj_remove_style_all(ln);
+    lv_obj_set_size(ln, w * 55 / 100, LV_MAX(2, w / 30));
+    lv_obj_set_style_radius(ln, 2, 0);
+    lv_obj_set_style_bg_opa(ln, LV_OPA_60, 0);
+    lv_obj_align(ln, LV_ALIGN_BOTTOM_LEFT, w / 7, -w / 9);
+    if (w >= K(70)) {
+        lv_obj_t * wv = lv_label_create(c);
+        lv_label_set_text(wv, LV_SYMBOL_WIFI);
+        lv_obj_set_style_text_font(wv, font_dp(20), 0);
+        lv_obj_update_layout(wv);
+        lv_obj_set_style_transform_pivot_x(wv, lv_obj_get_width(wv) / 2, 0);
+        lv_obj_set_style_transform_pivot_y(wv, lv_obj_get_height(wv) / 2, 0);
+        lv_obj_set_style_transform_rotation(wv, 900, 0);
+        lv_obj_align(wv, LV_ALIGN_RIGHT_MID, -w / 8, -w / 20);
+    }
+    kiosk_set_clickable(c, false);
+    return c;
+}
+
+static void visit_update_countdown(void) {
+    if (!visit_bar || !visit_active) return;
+    int32_t total = (int32_t)scanner_cfg_ctx.visit_s * 1000;
+    int32_t left = total - (int32_t)lv_tick_elaps(visit_last_tick);
+    if (left < 0) left = 0;
+    lv_bar_set_range(visit_bar, 0, total > 0 ? total : 1);
+    lv_bar_set_value(visit_bar, left, LV_ANIM_OFF);
+    char t[40];
+    snprintf(t, sizeof(t), "Finishing in %d s", (int)((left + 999) / 1000));
+    if (strcmp(lv_label_get_text(visit_left), t) != 0) lv_label_set_text(visit_left, t);
+}
+
+static void visit_render(void) {
+    if (!visit_view) return;
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    bool sh = lv_display_get_vertical_resolution(lv_display_get_default()) < K(400);
+    bool portrait = lv_display_get_horizontal_resolution(lv_display_get_default()) <
+                    lv_display_get_vertical_resolution(lv_display_get_default());
+    set_card_icon_color(visit_icon, st->accent_color_hex);
+    lv_label_set_text_fmt(visit_who, "Card %s", visit_card);
+    lv_obj_set_style_text_color(visit_who, lv_color_hex(st->text_color_hex), 0);
+    uint32_t sub_col = st->text_color_hex;
+    lv_opa_t sub_opa = LV_OPA_60;
+    const char * sub = "Scan items to take or return";
+    if (kiosk_state == KIOSK_SCANNING) { sub = "Scanning... hold the code in front of the scanner"; sub_col = st->accent_color_hex; sub_opa = LV_OPA_COVER; }
+    else if (serial_fd < 0) { sub = "Scanner disconnected. Type the code, or plug the scanner in."; sub_col = COLOR_ERR; sub_opa = LV_OPA_COVER; }
+    else if (scanner_silent) { sub = "The scanner isn't responding. Type the code instead."; sub_col = COLOR_ERR; sub_opa = LV_OPA_COVER; }
+    else if (touch_mode()) sub = last_scan_missed ? "No code was read. Tap here to try again." : "Tap here, then hold the code to the scanner";
+    lv_label_set_text(visit_sub, sub);
+    lv_obj_set_style_text_color(visit_sub, lv_color_hex(sub_col), 0);
+    lv_obj_set_style_text_opa(visit_sub, sub_opa, 0);
+
+    /* The list, newest first */
+    lv_obj_clean(visit_list);
+    if (visit_n == 0) {
+        lv_obj_t * e = lv_label_create(visit_list);
+        lv_label_set_text(e, "Nothing scanned yet");
+        lv_obj_set_style_text_font(e, font_dp(16), 0);
+        lv_obj_set_style_text_color(e, lv_color_hex(st->text_color_hex), 0);
+        lv_obj_set_style_text_opa(e, LV_OPA_60, 0);
+        lv_obj_set_style_pad_top(e, K(8), 0);
+    }
+    for (int i = visit_n - 1; i >= 0; i--) {
+        const visit_row_t * v = &visit_rows[i];
+        bool grey = v->kind == ROW_ALREADY || v->kind == ROW_REPEAT;
+        uint32_t col = v->kind == ROW_OUT ? COLOR_OUT : v->kind == ROW_IN ? COLOR_IN : st->text_color_hex;
+        char detail[96], dur[48];
+        switch (v->kind) {
+            case ROW_OUT: snprintf(detail, sizeof(detail), "checked out to you%s", v->saved ? "" : " (not saved)"); break;
+            case ROW_IN:
+                fmt_duration((v->in_ms / 1000 - v->out_ms / 1000) * 1000, dur, sizeof(dur));
+                snprintf(detail, sizeof(detail), "returned, was out %s%s", dur, v->saved ? "" : " (not saved)");
+                break;
+            case ROW_ALREADY: snprintf(detail, sizeof(detail), "already in this list"); break;
+            default: snprintf(detail, sizeof(detail), "just scanned, not counted"); break;
+        }
+        lv_obj_t * r = lv_obj_create(visit_list);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_scrollable(r, false);
+        kiosk_set_clickable(r, false);
+        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(r, lv_color_hex(type_key_color()), 0);
+        lv_obj_set_style_radius(r, K(10), 0);
+        lv_obj_set_style_pad_hor(r, K(10), 0);
+        lv_obj_set_style_pad_ver(r, sh ? K(5) : K(8), 0);
+        lv_obj_set_style_pad_column(r, K(10), 0);
+        lv_obj_set_flex_flow(r, portrait ? LV_FLEX_FLOW_ROW_WRAP : LV_FLEX_FLOW_ROW); /* narrow: detail drops below */
+        lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(r, K(2), 0);
+        lv_obj_t * tag = lv_obj_create(r);
+        lv_obj_remove_style_all(tag);
+        lv_obj_set_size(tag, K(48), LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(tag, K(6), 0);
+        lv_obj_set_style_pad_ver(tag, K(2), 0);
+        lv_obj_set_style_bg_opa(tag, grey ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(tag, lv_color_hex(col), 0);
+        kiosk_set_clickable(tag, false);
+        lv_obj_t * tl = lv_label_create(tag);
+        lv_label_set_text(tl, v->kind == ROW_OUT ? "OUT" : v->kind == ROW_IN ? "IN" : "-");
+        lv_obj_set_style_text_font(tl, font_dp(13), 0);
+        lv_obj_set_style_text_color(tl, lv_color_hex(grey ? st->text_color_hex : st->surface_color_hex), 0);
+        lv_obj_center(tl);
+        lv_obj_t * cl = lv_label_create(r);
+        lv_label_set_text(cl, v->code);
+        lv_label_set_long_mode(cl, LV_LABEL_LONG_DOT);
+        if (portrait) lv_obj_set_flex_grow(cl, 1);      /* the code has the line to itself */
+        else lv_obj_set_style_max_width(cl, lv_pct(50), 0);
+        lv_obj_set_style_text_font(cl, font_dp(sh ? 16 : 20), 0);
+        lv_obj_set_style_text_color(cl, lv_color_hex(st->text_color_hex), 0);
+        lv_obj_set_style_text_opa(cl, grey ? LV_OPA_60 : LV_OPA_COVER, 0);
+        lv_obj_t * dl = lv_label_create(r);
+        lv_label_set_text(dl, detail);
+        lv_label_set_long_mode(dl, LV_LABEL_LONG_DOT);
+        if (portrait) {                    /* own line under the code, lined up with it */
+            lv_obj_set_width(dl, lv_pct(100));
+            lv_obj_set_height(dl, lv_font_get_line_height(font_dp(sh ? 13 : 15)));
+            if ((float)lv_display_get_horizontal_resolution(lv_display_get_default()) / ui_k >= 420.0f)
+                lv_obj_set_style_pad_left(dl, K(48) + K(10), 0);  /* narrow: use the whole width */
+        } else {
+            lv_obj_set_flex_grow(dl, 1);
+            lv_obj_set_style_text_align(dl, LV_TEXT_ALIGN_RIGHT, 0);
+        }
+        lv_obj_set_style_text_font(dl, font_dp(sh ? 13 : 15), 0);
+        lv_obj_set_style_text_color(dl, lv_color_hex(col), 0);
+        lv_obj_set_style_text_opa(dl, grey ? LV_OPA_60 : LV_OPA_COVER, 0);
+    }
+    /* Only whole rows: drop the ones that don't fit */
+    lv_obj_update_layout(visit_view);
+    lv_area_t la;
+    lv_obj_get_coords(visit_list, &la);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(visit_list); i++) {
+        lv_obj_t * r = lv_obj_get_child(visit_list, (int32_t)i);
+        lv_area_t ra;
+        lv_obj_get_coords(r, &ra);
+        if (ra.y2 > la.y2) kiosk_set_hidden(r, true);
+    }
+    visit_update_countdown();
+}
+
+static void card_msg_clear_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    card_msg_timer = NULL;
+    card_first = false;
+    summary_shown = false;
+    render_state();
+}
+
+static void card_msg_show(uint32_t ms) {
+    if (card_msg_timer) lv_timer_delete(card_msg_timer);
+    card_msg_timer = lv_timer_create(card_msg_clear_cb, ms, NULL);
+    lv_timer_set_repeat_count(card_msg_timer, 1);
+}
+
+static void type_open(void);
+
+static void visit_end(bool summary) {
+    if (!visit_active) return;
+    visit_active = false;
+    type_close();
+    if (kiosk_state == KIOSK_SCANNING) {     /* touch mode: stop the scanner */
+        scanner_config_stop_decode(&scanner_cfg_ctx);
+        stop_scan_timeout();
+        kiosk_state = (serial_fd < 0) ? KIOSK_OFFLINE : scanner_silent ? KIOSK_NO_RESPONSE : KIOSK_IDLE;
+    }
+    SCANNER_LOG("[card] visit of %s ended: %d out, %d in\n", visit_card, visit_outs, visit_ins);
+    if (summary) {
+        summary_shown = true;
+        card_msg_show(3000);
+    }
+    render_state();
+}
+
+static void card_tapped(const char * card) {
+    lv_display_trigger_activity(lv_display_get_default());
+    saver_hide();
+    SCANNER_LOG("[card] %s\n", card);
+    scanner_config_notify_card(card);          /* Settings shows it as a test */
+    if (!scanner_cfg_ctx.card_reader_enabled || scanner_config_is_open()) return;
+    if (visit_active && strcmp(card, visit_card) == 0) { /* same card again: more time */
+        visit_last_tick = lv_tick_get();
+        visit_update_countdown();
+        return;
+    }
+    if (visit_active) visit_end(false);        /* another person: switch straight away */
+    if (card_msg_timer) { lv_timer_delete(card_msg_timer); card_msg_timer = NULL; }
+    card_first = summary_shown = false;
+    visit_active = true;
+    snprintf(visit_card, sizeof(visit_card), "%s", card);
+    visit_n = visit_outs = visit_ins = 0;
+    visit_last_tick = lv_tick_get();
+    last_scan_missed = false;
+    render_state();
+}
+
+/* An item scanned (or typed) with the card reader on */
+static void visit_item(const char * code) {
+    if (!visit_active) {                       /* no card yet: nothing is recorded */
+        summary_shown = false;
+        card_first = true;
+        snprintf(card_first_code, sizeof(card_first_code), "%s", code);
+        card_msg_show(4000);
+        render_state();
+        return;
+    }
+    visit_last_tick = lv_tick_get();
+    visit_row_t v;
+    memset(&v, 0, sizeof(v));
+    snprintf(v.code, sizeof(v.code), "%s", code);
+    bool seen = false;
+    for (int i = 0; i < visit_n; i++) {
+        if ((visit_rows[i].kind == ROW_OUT || visit_rows[i].kind == ROW_IN) && strcmp(visit_rows[i].code, code) == 0) seen = true;
+    }
+    if (seen) {
+        v.kind = ROW_ALREADY;                  /* scanned twice in one visit: not flipped back */
+        if (visit_n > 0 && visit_rows[visit_n - 1].kind == ROW_ALREADY && strcmp(visit_rows[visit_n - 1].code, code) == 0) {
+            render_state();
+            return;                            /* already the newest line */
+        }
+    } else {
+        scan_result_t r;
+        scan_log_record(code, visit_card, &r);
+        v.out_ms = r.out_ms;
+        v.in_ms = r.in_ms;
+        v.saved = r.saved;
+        if (r.action == SCAN_ACTION_CHECK_IN) { v.kind = ROW_IN; visit_ins++; }
+        else if (r.action == SCAN_ACTION_CHECK_OUT) { v.kind = ROW_OUT; visit_outs++; }
+        else v.kind = ROW_REPEAT;
+    }
+    if (visit_n == VISIT_MAX) { memmove(visit_rows, visit_rows + 1, (VISIT_MAX - 1) * sizeof(visit_rows[0])); visit_n--; }
+    visit_rows[visit_n++] = v;
+    render_state();
+}
+
+/* 4x a second: the countdown, and the end of a visit nobody finished */
+static void visit_timer_cb(lv_timer_t * t) {
+    LV_UNUSED(t);
+    if (!visit_active) return;
+    if (type_page || kiosk_state == KIOSK_SCANNING) visit_last_tick = lv_tick_get(); /* still busy */
+    if (lv_tick_elaps(visit_last_tick) >= (uint32_t)scanner_cfg_ctx.visit_s * 1000u) { visit_end(true); return; }
+    visit_update_countdown();
+}
+
+static void visit_done_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    visit_end(true);
+}
+
+static void visit_type_cb(lv_event_t * e) {
+    LV_UNUSED(e);
+    visit_last_tick = lv_tick_get();
+    type_open();
+}
+
+static lv_obj_t * visit_button(lv_obj_t * parent, const char * text, bool accent, int32_t h, lv_event_cb_t cb) {
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    lv_obj_t * b = lv_button_create(parent);
+    lv_obj_set_height(b, h);
+    lv_obj_set_style_pad_hor(b, K(16), 0);
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_ext_click_area(b, K(6));
+    lv_obj_set_style_bg_color(b, lv_color_hex(accent ? st->accent_color_hex : type_key_color()), 0);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t * l = lv_label_create(b);
+    lv_label_set_text(l, text);
+    lv_obj_set_style_text_font(l, font_dp(16), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(accent ? st->surface_color_hex : st->text_color_hex), 0);
+    lv_obj_center(l);
+    return b;
+}
+
+/* Built with the rest of the kiosk screen; shown only during a visit */
+static void visit_build(lv_obj_t * card, bool short_scr) {
+    int32_t w = lv_display_get_horizontal_resolution(lv_display_get_default());
+    int32_t h = lv_display_get_vertical_resolution(lv_display_get_default());
+    bool portrait = w < h;
+    bool narrow = (float)w / ui_k < 420.0f;          /* small portrait screens */
+    visit_view = lv_obj_create(card);
+    lv_obj_remove_style_all(visit_view);
+    kiosk_set_ignore_layout(visit_view, true);
+    lv_obj_set_size(visit_view, lv_pct(100), lv_pct(100));
+    lv_obj_set_scrollable(visit_view, false);
+    kiosk_set_clickable(visit_view, false);       /* taps reach the card (touch mode: scan) */
+    lv_obj_set_flex_flow(visit_view, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(visit_view, short_scr ? K(6) : K(12), 0);
+
+    lv_obj_t * top = lv_obj_create(visit_view);
+    lv_obj_remove_style_all(top);
+    lv_obj_set_size(top, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_scrollable(top, false);
+    kiosk_set_clickable(top, false);
+    lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(top, K(10), 0);
+    visit_icon = make_card_icon(top, (short_scr || narrow) ? K(44) : K(60));
+    if (narrow) kiosk_set_hidden(visit_icon, true);  /* room for the whole card number */
+    lv_obj_t * who = lv_obj_create(top);
+    lv_obj_remove_style_all(who);
+    lv_obj_set_height(who, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(who, 1);
+    lv_obj_set_scrollable(who, false);
+    kiosk_set_clickable(who, false);
+    lv_obj_set_flex_flow(who, LV_FLEX_FLOW_COLUMN);
+    visit_who = lv_label_create(who);
+    lv_obj_set_width(visit_who, lv_pct(100));
+    lv_label_set_long_mode(visit_who, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(visit_who, font_dp((short_scr || narrow) ? 20 : 26), 0);
+    lv_obj_set_height(visit_who, lv_font_get_line_height(font_dp((short_scr || narrow) ? 20 : 26))); /* one line */
+    visit_sub = lv_label_create(who);
+    lv_obj_set_width(visit_sub, lv_pct(100));
+    lv_label_set_long_mode(visit_sub, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(visit_sub, font_dp((short_scr || narrow) ? 13 : 15), 0);
+    lv_obj_set_height(visit_sub, lv_font_get_line_height(font_dp((short_scr || narrow) ? 13 : 15)));
+    int32_t bh = short_scr ? K(40) : K(48);
+    if (!portrait) {
+        visit_type_btn = visit_button(top, short_scr ? LV_SYMBOL_KEYBOARD : LV_SYMBOL_KEYBOARD "  Type code", false, bh, visit_type_cb);
+        visit_done_btn = visit_button(top, LV_SYMBOL_OK "  Done", true, bh, visit_done_cb);
+    }
+
+    visit_list = lv_obj_create(visit_view);
+    lv_obj_remove_style_all(visit_list);
+    lv_obj_set_width(visit_list, lv_pct(100));
+    lv_obj_set_flex_grow(visit_list, 1);
+    lv_obj_set_scrollable(visit_list, false);
+    kiosk_set_clickable(visit_list, false);
+    lv_obj_set_style_clip_corner(visit_list, true, 0);
+    lv_obj_set_flex_flow(visit_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(visit_list, short_scr ? K(4) : K(8), 0);
+
+    if (portrait) {                               /* big buttons at the bottom, easy to reach */
+        lv_obj_t * row = lv_obj_create(visit_view);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_scrollable(row, false);
+        kiosk_set_clickable(row, false);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(row, K(12), 0);
+        visit_type_btn = visit_button(row, narrow ? LV_SYMBOL_KEYBOARD "  Type" : LV_SYMBOL_KEYBOARD "  Type code", false, K(56), visit_type_cb);
+        visit_done_btn = visit_button(row, LV_SYMBOL_OK "  Done", true, K(56), visit_done_cb);
+        lv_obj_set_flex_grow(visit_type_btn, 1);
+        lv_obj_set_flex_grow(visit_done_btn, 1);
+    }
+
+    lv_obj_t * bot = lv_obj_create(visit_view);
+    lv_obj_remove_style_all(bot);
+    lv_obj_set_size(bot, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_scrollable(bot, false);
+    kiosk_set_clickable(bot, false);
+    lv_obj_set_flex_flow(bot, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bot, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(bot, K(10), 0);
+    visit_bar = lv_bar_create(bot);
+    lv_obj_set_height(visit_bar, K(6));
+    lv_obj_set_flex_grow(visit_bar, 1);
+    kiosk_set_clickable(visit_bar, false);
+    visit_left = lv_label_create(bot);
+    lv_label_set_text(visit_left, "");
+    lv_obj_set_style_text_font(visit_left, font_dp(14), 0);
+    kiosk_set_hidden(visit_view, true);
+}
+
+/* Colours that follow the theme (called from yonukiosk_apply_display_config) */
+static void visit_apply_style(void) {
+    if (!visit_view) return;
+    const scanner_ui_style_t * st = &scanner_cfg_ctx.ui_style;
+    lv_obj_set_style_bg_color(visit_bar, lv_color_hex(type_key_color()), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(visit_bar, lv_color_hex(st->accent_color_hex), LV_PART_INDICATOR);
+    lv_obj_set_style_text_color(visit_left, lv_color_hex(st->text_color_hex), 0);
+    lv_obj_set_style_text_opa(visit_left, LV_OPA_60, 0);
+    if (visit_type_btn) {
+        lv_obj_set_style_bg_color(visit_type_btn, lv_color_hex(type_key_color()), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(visit_type_btn, 0), lv_color_hex(st->text_color_hex), 0);
+    }
+    if (visit_done_btn) {
+        lv_obj_set_style_bg_color(visit_done_btn, lv_color_hex(st->accent_color_hex), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(visit_done_btn, 0), lv_color_hex(st->surface_color_hex), 0);
+    }
 }
 
 static void show_scanned_code(const char * barcode_text) {
@@ -764,13 +1400,22 @@ static void show_scanned_code(const char * barcode_text) {
     saver_hide();
     type_close(); /* a real scan while typing: the scan wins */
 
+    if (scanner_cfg_ctx.card_reader_enabled) {   /* card reader: items belong to a visit */
+        stop_scan_timeout();
+        last_scan_missed = false;
+        if (kiosk_state == KIOSK_SCANNING) kiosk_state = KIOSK_IDLE;
+        scanner_config_notify_scan(barcode_text);
+        visit_item(barcode_text);
+        return;
+    }
+
     /* A new code always replaces the one on screen straight away and restarts
      * the hold countdown */
     snprintf(last_code, sizeof(last_code), "%s", barcode_text);
     stop_scan_timeout();          /* touch mode: the scanner stops by itself after a read */
     last_scan_missed = false;
     /* Check the item in or out (saved to SQLite, ~1 ms), then show what happened */
-    scan_log_record(barcode_text, &last_result);
+    scan_log_record(barcode_text, NULL, &last_result);
     kiosk_state = KIOSK_SCANNED;
     render_state();
     lv_refr_now(NULL);            /* draw it now */
@@ -812,6 +1457,7 @@ static void scan_timeout_cb(lv_timer_t * t) {
 static void card_tap_cb(lv_event_t * e) {
     LV_UNUSED(e);
     if (!touch_mode() || serial_fd < 0 || scanner_silent) return;
+    if (scanner_cfg_ctx.card_reader_enabled && !visit_active) return; /* tap a card first */
     if (kiosk_state == KIOSK_SCANNING) {
         scanner_config_stop_decode(&scanner_cfg_ctx);
         last_scan_missed = false;
@@ -852,6 +1498,7 @@ static void status_chip_cb(lv_event_t * e) {
     checking_link = true;
     render_state();
     if (serial_fd < 0) link_monitor_timer(NULL);                 /* try to reopen the port now */
+    if (scanner_cfg_ctx.card_reader_enabled && card_fd < 0) card_reader_open(); /* and the card reader */
     if (serial_fd >= 0) scanner_config_check_scanner(&scanner_cfg_ctx);
     /* Keep the spinner for at least 0.6 s so the check is visible */
     lv_timer_t * t = lv_timer_create(check_done_timer, 600, NULL);
@@ -860,6 +1507,7 @@ static void status_chip_cb(lv_event_t * e) {
 
 static void cfg_button_event_cb(lv_event_t * e) {
     if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+        visit_end(false);                        /* a visit doesn't carry on behind Settings */
         scanner_config_set_serial_fd(&scanner_cfg_ctx, serial_fd);
         scanner_config_open(&scanner_cfg_ctx, main_screen);
     }
@@ -1292,6 +1940,10 @@ static void kiosk_build_ui(void) {
     kiosk_set_clickable(card_code, true);                         /* touch mode: tap to scan */
     lv_obj_add_event_cb(card_code, card_tap_cb, LV_EVENT_CLICKED, NULL);
 
+    card_icon = make_card_icon(card_code, short_scr ? K(76) : K(120));
+    lv_obj_set_style_margin_bottom(card_icon, short_scr ? K(2) : K(8), 0);
+    kiosk_set_hidden(card_icon, true);
+
     lbl_caption = lv_label_create(card_code);
     lv_obj_set_style_text_font(lbl_caption, font_dp(14), 0);
     lv_obj_set_style_text_letter_space(lbl_caption, K(2), 0);
@@ -1326,6 +1978,8 @@ static void kiosk_build_ui(void) {
         int32_t pad = short_scr ? K(16) : K(32);
         int32_t lift = short_scr ? K(8) : K(12);                /* raise the button a little off the card edge */
         lv_obj_set_style_pad_bottom(card_code, pad + bh + lift, 0);
+        card_pad = pad;                                        /* card reader on: no type button here */
+        card_pad_btn = pad + bh + lift;
         type_btn = lv_button_create(card_code);
         kiosk_set_ignore_layout(type_btn, true);
         lv_obj_set_height(type_btn, bh);
@@ -1345,6 +1999,8 @@ static void kiosk_build_ui(void) {
     lv_bar_set_range(hold_bar, 0, 1000);
     lv_obj_set_style_bg_opa(hold_bar, LV_OPA_10, LV_PART_MAIN);
     kiosk_set_hidden(hold_bar, true);
+
+    visit_build(card_code, short_scr);
 
     yonukiosk_apply_display_config();
 }
@@ -1385,5 +2041,7 @@ void yonukiosk_init(const char *port_path, bool touch_mode) {
     lv_timer_create(link_monitor_timer, 1000, NULL);
     lv_timer_create(clock_timer_cb, 250, NULL);
     lv_timer_create(saver_timer_cb, 500, NULL);
+    lv_timer_create(card_poll_timer, 20, NULL);   /* card reader: key presses, and finding it */
+    lv_timer_create(visit_timer_cb, 250, NULL);   /* visit countdown */
     lv_timer_create(scanner_check_timer, SCANNER_CHECK_MS, NULL); /* follow setup barcodes scanned meanwhile */    /* screen saver: idle check + drifting clock */    /* live clock: checked 4x a second so seconds tick on time */
 }

@@ -2187,6 +2187,7 @@ static void text_size_cb(lv_event_t *e) {
 
 /* Screen saver (kiosk only, nothing is sent to the scanner) */
 static lv_obj_t *s_saver_seg;
+static lv_obj_t *s_lbl_card_sub, *s_lbl_last_card, *s_visit_seg; /* Settings > System > Card reader */
 static void saver_switch_cb(lv_event_t *e) {
     s_ctx->screensaver_enabled = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
     s_dirty = true;
@@ -2464,6 +2465,58 @@ static void build_display_page(lv_obj_t *tab) {
     refresh_display_widgets();
 }
 
+/* ---------- Card reader ---------- */
+#define VISIT_OPT_COUNT 4
+static const uint8_t VISIT_S[VISIT_OPT_COUNT] = { 10, 20, 30, 60 };
+static const char *const VISIT_MAP[] = { "10 s", "20 s", "30 s", "60 s", "" };
+
+static void update_card_labels(void) {
+    if (!s_ctx) return;
+    if (s_lbl_card_sub) {
+        char m[160];
+        uint32_t col = C_MUTED;
+        if (!s_ctx->card_reader_enabled) {
+            snprintf(m, sizeof(m), "Off: items are checked in and out without a card.");
+        } else if (s_ctx->card_reader_found) {
+            snprintf(m, sizeof(m), "Connected: %s. Tap a card, then scan items.", s_ctx->card_reader_name);
+            col = C_OK;
+        } else {
+            snprintf(m, sizeof(m), "Not found. Plug in the card reader (" CARD_READER_NAME "); it is found by itself.");
+            col = C_ERR;
+        }
+        lv_label_set_text(s_lbl_card_sub, m);
+        lv_obj_set_style_text_color(s_lbl_card_sub, lv_color_hex(col), 0);
+    }
+    if (s_lbl_last_card) lv_label_set_text(s_lbl_last_card, s_ctx->last_card[0] ? s_ctx->last_card : "-");
+    if (s_visit_seg) set_disabled(s_visit_seg, !s_ctx->card_reader_enabled);
+}
+
+static void card_switch_cb(lv_event_t *e) {
+    s_ctx->card_reader_enabled = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+    s_dirty = true;
+    update_card_labels();
+    toast_show(TOAST_OK, s_ctx->card_reader_enabled ? "Card reader on: tap a card before scanning"
+                                                    : "Card reader off: scan items without a card");
+}
+
+static void visit_time_cb(lv_event_t *e) {
+    uint32_t id = lv_buttonmatrix_get_selected_button(lv_event_get_target_obj(e));
+    if (id >= VISIT_OPT_COUNT) return;
+    s_ctx->visit_s = VISIT_S[id];
+    s_dirty = true;
+}
+
+void scanner_config_notify_card(const char *card) {
+    if (s_ctx && card) snprintf(s_ctx->last_card, sizeof(s_ctx->last_card), "%s", card);
+    if (!s_cfg_scr || !card || !card[0]) return;
+    update_card_labels();
+    toast_show(TOAST_INFO, "Card: %s", card);
+}
+
+void scanner_config_card_reader_changed(void) {
+    if (s_cfg_scr) update_card_labels();
+}
+
 static void build_system_page(lv_obj_t *page) {
     lv_obj_t *card = make_section(page, "CONNECTION");
     make_row(card, "Scanner port", "", false, &s_lbl_conn_sub);
@@ -2476,6 +2529,21 @@ static void build_system_page(lv_obj_t *page) {
     s_lbl_baud_val = make_label(brow, BAUD_NAMES[s_ctx->baud_rate], s_font_body, C_ACCENT);
     make_label(brow, LV_SYMBOL_RIGHT, s_font_small, C_MUTED);
     update_conn_labels();
+
+    card = make_section(page, "CARD READER");
+    lv_obj_t *crow = make_row(card, "Card reader", "", false, &s_lbl_card_sub);
+    lv_obj_t *csw = make_switch_ud(crow, s_ctx->card_reader_enabled, true, card_switch_cb, NULL);
+    obj_set_clickable(crow, true);                             /* tap the row to flip it */
+    lv_obj_add_event_cb(crow, switch_row_click_cb, LV_EVENT_CLICKED, csw);
+    lv_obj_t *lrow = make_row(card, "Last card", "Tap a card on the reader to test it", false, NULL);
+    s_lbl_last_card = make_label(lrow, "-", s_font_body, C_ACCENT);
+    make_row(card, "Finish a visit after", "No scan for this long ends the visit", false, NULL);
+    uint32_t visit_idx = 1;
+    for (uint32_t i = 0; i < VISIT_OPT_COUNT; i++) {
+        if (VISIT_S[i] == s_ctx->visit_s) visit_idx = i;
+    }
+    s_visit_seg = seg_create(card, VISIT_MAP, 1, visit_idx, visit_time_cb);
+    update_card_labels();
 
     card = make_section(page, "SECURITY");
     lv_obj_t *prow = make_row(card, "Settings PIN", "6 digits, asked every time Settings opens", false, NULL);
@@ -2703,6 +2771,7 @@ static void reset_widget_refs(void) {
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
     s_disp_scroller = NULL;
     s_saver_seg = NULL;
+    s_lbl_card_sub = s_lbl_last_card = s_visit_seg = NULL;
     memset(s_swatch, 0, sizeof(s_swatch));
     memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
     memset(s_theme_chip, 0, sizeof(s_theme_chip));
@@ -3228,6 +3297,8 @@ void scanner_config_init(scanner_config_ctx_t *ctx, int serial_fd) {
     ctx->result_hold_ms = 4000;
     ctx->screensaver_enabled = true;
     ctx->screensaver_ms = 5 * 60000u;
+    ctx->card_reader_enabled = true;
+    ctx->visit_s = 20;
     ctx->settings_scale_pct = 100;
 
     scanner_config_load(ctx, SCANNER_CONFIG_FILE);
@@ -3441,6 +3512,11 @@ bool scanner_config_save(const scanner_config_ctx_t *ctx, const char *path) {
     json_object_object_add(di, "screen_saver", ss);
     json_object_object_add(root, "display", di);
 
+    json_object *cr = json_object_new_object();
+    json_object_object_add(cr, "enabled", json_object_new_boolean(ctx->card_reader_enabled));
+    json_object_object_add(cr, "visit_seconds", json_object_new_int(ctx->visit_s));
+    json_object_object_add(root, "card_reader", cr);
+
     if (ctx->pin_hash[0]) { /* only once a PIN was set; otherwise the default 000000 applies */
         json_object *se = json_object_new_object();
         json_object_object_add(se, "pin_sha256", json_object_new_string(ctx->pin_hash));
@@ -3573,6 +3649,9 @@ bool scanner_config_load(scanner_config_ctx_t *ctx, const char *path) {
     json_object *ss = j_get(di, "screen_saver");
     j_bool(ss, "enabled", &ctx->screensaver_enabled);
     if (j_int(ss, "wait_min", 1, 240, &i)) ctx->screensaver_ms = (uint32_t)i * 60000u;
+    json_object *cr = j_get(root, "card_reader");
+    j_bool(cr, "enabled", &ctx->card_reader_enabled);
+    if (j_int(cr, "visit_seconds", 5, 255, &i)) ctx->visit_s = (uint8_t)i;
 
     const char *ph = j_str(j_get(root, "security"), "pin_sha256");
     if (ph && strlen(ph) == 64 && strspn(ph, "0123456789abcdef") == 64) snprintf(ctx->pin_hash, sizeof(ctx->pin_hash), "%s", ph);
