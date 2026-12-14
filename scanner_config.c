@@ -2910,7 +2910,9 @@ static void build_screen(int active_tab) {
 #define PIN_LOCK_S    30
 #define PIN_DEFAULT   "000000"
 
-typedef enum { PIN_UNLOCK, PIN_NEW, PIN_CONFIRM } pin_mode_t;
+typedef enum { PIN_UNLOCK, PIN_CURRENT, PIN_NEW, PIN_CONFIRM } pin_mode_t;
+/* Modes that check the PIN: they share the wrong-try count and the lockout */
+#define PIN_CHECKS(m) ((m) == PIN_UNLOCK || (m) == PIN_CURRENT)
 
 static lv_obj_t *s_pin_box, *s_pin_title, *s_pin_msg, *s_pin_pad;
 static lv_obj_t *s_pin_dots[PIN_LEN];
@@ -3058,9 +3060,15 @@ static void pin_complete_cb(lv_timer_t *t) {
     s_pin_n = 0;
     s_pin_buf[0] = '\0';
 
-    if (s_pin_mode == PIN_UNLOCK) {
+    if (PIN_CHECKS(s_pin_mode)) {
         if (pin_matches(entered)) {
             s_pin_fails = 0;
+            if (s_pin_mode == PIN_CURRENT) { /* changing the PIN: now ask for the new one */
+                s_pin_mode = PIN_NEW;
+                pin_set_text("Enter a new 6-digit PIN", "", C_MUTED);
+                pin_show_dots();
+                return;
+            }
             pin_close();
             open_settings_now();
             return;
@@ -3110,7 +3118,7 @@ static void pin_key_cb(lv_event_t *e) {
             lv_timer_set_repeat_count(t, 1);
         }
     }
-    if (s_pin_mode == PIN_UNLOCK && s_pin_n == 1 && s_pin_fails == 0) pin_set_text(NULL, "", C_MUTED);
+    if (PIN_CHECKS(s_pin_mode) && s_pin_n == 1 && s_pin_fails == 0) pin_set_text(NULL, "", C_MUTED);
     pin_show_dots();
 }
 
@@ -3143,7 +3151,8 @@ static void pin_open(pin_mode_t mode) {
     lv_obj_set_flex_align(s_pin_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(s_pin_box, SC(16), 0);
     if (side_by_side) lv_obj_set_width(s_pin_box, LV_MIN(SC(200), w / 2 - SC(40)));
-    s_pin_title = make_label(s_pin_box, mode == PIN_UNLOCK ? "Enter PIN" : "Enter a new 6-digit PIN",
+    s_pin_title = make_label(s_pin_box, mode == PIN_UNLOCK ? "Enter PIN" : mode == PIN_CURRENT ? "Enter the current PIN"
+                                                                                     : "Enter a new 6-digit PIN",
                              s_font_title, C_TEXT);
     lv_obj_set_style_text_align(s_pin_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_pin_title, LV_LABEL_LONG_WRAP);
@@ -3158,7 +3167,8 @@ static void pin_open(pin_mode_t mode) {
         lv_obj_set_style_bg_color(s_pin_dots[i], lv_color_hex(C_ACCENT), 0);
         lv_obj_set_style_border_width(s_pin_dots[i], SC(2), 0);
     }
-    s_pin_msg = make_label(s_pin_box, mode == PIN_UNLOCK ? "to open Settings" : "", s_font_small, C_MUTED);
+    s_pin_msg = make_label(s_pin_box, mode == PIN_UNLOCK ? "to open Settings" : mode == PIN_CURRENT ? "to change the PIN" : "",
+                           s_font_small, C_MUTED);
     lv_obj_set_style_text_align(s_pin_msg, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_pin_msg, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_pin_msg, side_by_side ? lv_pct(100) : LV_MIN(SC(320), w - SC(32)));
@@ -3193,12 +3203,12 @@ static void pin_open(pin_mode_t mode) {
     lv_obj_add_event_cb(s_pin_pad, pin_key_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     pin_show_dots();
-    if (mode == PIN_UNLOCK && s_pin_fails >= PIN_MAX_TRIES) pin_start_lockout(false); /* still locked out: countdown continues */
+    if (PIN_CHECKS(mode) && s_pin_fails >= PIN_MAX_TRIES) pin_start_lockout(false); /* still locked out: countdown continues */
 }
 
 static void change_pin_btn_cb(lv_event_t *e) {
     LV_UNUSED(e);
-    pin_open(PIN_NEW); /* already inside Settings: no need for the current PIN */
+    pin_open(PIN_CURRENT); /* the current PIN first, then the new one twice */
 }
 
 /* =========================================================================
