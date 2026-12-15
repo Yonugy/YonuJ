@@ -2187,7 +2187,7 @@ static void text_size_cb(lv_event_t *e) {
 
 /* Screen saver (kiosk only, nothing is sent to the scanner) */
 static lv_obj_t *s_saver_seg;
-static lv_obj_t *s_lbl_card_sub, *s_lbl_last_card, *s_visit_seg; /* Settings > System > Card reader */
+static lv_obj_t *s_lbl_card_sub, *s_visit_seg; /* Settings > System > Card reader */
 static void saver_switch_cb(lv_event_t *e) {
     s_ctx->screensaver_enabled = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
     s_dirty = true;
@@ -2487,7 +2487,6 @@ static void update_card_labels(void) {
         lv_label_set_text(s_lbl_card_sub, m);
         lv_obj_set_style_text_color(s_lbl_card_sub, lv_color_hex(col), 0);
     }
-    if (s_lbl_last_card) lv_label_set_text(s_lbl_last_card, s_ctx->last_card[0] ? s_ctx->last_card : "-");
     if (s_visit_seg) set_disabled(s_visit_seg, !s_ctx->card_reader_enabled);
 }
 
@@ -2507,10 +2506,8 @@ static void visit_time_cb(lv_event_t *e) {
 }
 
 void scanner_config_notify_card(const char *card) {
-    if (s_ctx && card) snprintf(s_ctx->last_card, sizeof(s_ctx->last_card), "%s", card);
     if (!s_cfg_scr || !card || !card[0]) return;
-    update_card_labels();
-    toast_show(TOAST_INFO, "Card: %s", card);
+    toast_show(TOAST_INFO, "Card read");            /* a quick test of the reader */
 }
 
 void scanner_config_card_reader_changed(void) {
@@ -2535,8 +2532,6 @@ static void build_system_page(lv_obj_t *page) {
     lv_obj_t *csw = make_switch_ud(crow, s_ctx->card_reader_enabled, true, card_switch_cb, NULL);
     obj_set_clickable(crow, true);                             /* tap the row to flip it */
     lv_obj_add_event_cb(crow, switch_row_click_cb, LV_EVENT_CLICKED, csw);
-    lv_obj_t *lrow = make_row(card, "Last card", "Tap a card on the reader to test it", false, NULL);
-    s_lbl_last_card = make_label(lrow, "-", s_font_body, C_ACCENT);
     make_row(card, "Finish a visit after", "No scan for this long ends the visit", false, NULL);
     uint32_t visit_idx = 1;
     for (uint32_t i = 0; i < VISIT_OPT_COUNT; i++) {
@@ -2771,7 +2766,7 @@ static void reset_widget_refs(void) {
     s_preview_bg = s_preview_card = s_preview_hint = s_preview_code = NULL;
     s_disp_scroller = NULL;
     s_saver_seg = NULL;
-    s_lbl_card_sub = s_lbl_last_card = s_visit_seg = NULL;
+    s_lbl_card_sub = s_visit_seg = NULL;
     memset(s_swatch, 0, sizeof(s_swatch));
     memset(s_swatch_lbl, 0, sizeof(s_swatch_lbl));
     memset(s_theme_chip, 0, sizeof(s_theme_chip));

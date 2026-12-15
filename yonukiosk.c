@@ -1219,7 +1219,7 @@ static void card_tapped(const char * card) {
     lv_display_trigger_activity(lv_display_get_default());
     saver_hide();
     SCANNER_LOG("[card] %s\n", card);
-    scanner_config_notify_card(card);          /* Settings shows it as a test */
+    scanner_config_notify_card(card);          /* Settings says "Card read", as a test */
     if (!scanner_cfg_ctx.card_reader_enabled || scanner_config_is_open()) return;
     if (visit_active && strcmp(card, visit_card) == 0) { /* same card again: more time */
         visit_last_tick = lv_tick_get();

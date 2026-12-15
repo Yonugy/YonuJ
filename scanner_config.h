@@ -150,7 +150,6 @@ typedef struct scanner_config_ctx_s {
     /* Filled in by the kiosk, shown in Settings */
     bool               card_reader_found;
     char               card_reader_name[64];
-    char               last_card[40];
 
     /* Settings screen sizing */
     float   ui_scale;             /* 0 = automatic from resolution; or a fixed scale, e.g. 2.0f */
@@ -181,7 +180,7 @@ bool scanner_config_is_open(void);
 /* Call from your scan handler. While settings are open, the code is shown as a
  * toast, so changes can be tested without leaving the screen. */
 void scanner_config_notify_scan(const char *barcode);
-/* Call when a card is read (shown in Settings while open) and when the card
+/* Call when a card is read ("Card read" in Settings while open) and when the card
  * reader is found or lost (ctx->card_reader_found / card_reader_name changed). */
 void scanner_config_notify_card(const char *card);
 void scanner_config_card_reader_changed(void);
