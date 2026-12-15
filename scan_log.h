@@ -19,12 +19,16 @@
  *   duration_s    INTEGER  seconds it was out, NULL while it is still out
  *   card_out      TEXT     card that checked it out (NULL without the card reader)
  *   card_in       TEXT     card that checked it in (any card can return an item)
+ *   card_out_error TEXT    why card_out was not authorized (e.g. 'invalid card'), NULL if it was
+ *   card_in_error  TEXT    the same for card_in
  *
  * Table "scan": every counted scan
  *   id, code
  *   unix_ms       INTEGER  time of the scan
  *   action        TEXT     'OUT' or 'IN'
  *   card          TEXT     card tapped for this scan (NULL without the card reader)
+ *   card_ok       INTEGER  1 = card authorized, 0 = not (scan still counted), NULL = no card
+ *   card_error    TEXT     why it was not authorized, NULL if it was
  * A code scanned again too soon (SCAN_REPEAT_GUARD_MS) is only shown on screen,
  * not saved.
  *
@@ -37,6 +41,8 @@
  *    WHERE check_in_ms IS NOT NULL ORDER BY id DESC;
  *   -- what one card has out right now
  *   SELECT code FROM "transaction" WHERE card_out = '0012345678' AND check_in_ms IS NULL;
+ *   -- check-outs by a card that was not authorized
+ *   SELECT code, card_out, card_out_error FROM "transaction" WHERE card_out_error IS NOT NULL;
  *
  * A scans.db made before the card reader is kept: the card columns are added
  * when it is opened, and older rows have no card (NULL).
@@ -83,8 +89,10 @@ typedef struct {
 bool scan_log_open(const char *path);
 
 /* Record a scan: checks the code in or out and fills *result.
- * card: the card tapped for it, or NULL/"" without the card reader. */
-bool scan_log_record(const char *code, const char *card, scan_result_t *result);
+ * card: the card tapped for it, or NULL/"" without the card reader.
+ * card_error: NULL/"" if the card is authorized, else why not (the scan is
+ * still counted and saved). Ignored without a card. */
+bool scan_log_record(const char *code, const char *card, const char *card_error, scan_result_t *result);
 
 void scan_log_close(void);
 

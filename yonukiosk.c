@@ -74,6 +74,8 @@ static char visit_card[40];
 static visit_row_t visit_rows[VISIT_MAX]; /* oldest first */
 static int visit_n = 0, visit_outs = 0, visit_ins = 0;
 static uint32_t visit_last_tick = 0;      /* last scan: the visit ends visit_s after it */
+static bool visit_card_ok = true;         /* card check: authorized or not */
+static char visit_card_err[64];           /* why not, e.g. "invalid card" ("" if authorized) */
 static bool summary_shown = false;        /* "ALL DONE" after a visit */
 static bool card_first = false;           /* an item was scanned before a card was tapped */
 static char card_first_code[48];
@@ -356,6 +358,7 @@ static void render_state(void) {
             }
             break;
     }
+    if (in_visit && !visit_card_ok) border_hex = COLOR_ERR; /* card not authorized */
     lv_obj_set_style_text_color(lbl_caption, lv_color_hex(caption_hex), 0);
     lv_obj_set_style_border_color(card_code, lv_color_hex(border_hex), 0);
     if (hold_bar) lv_obj_set_style_bg_color(hold_bar, lv_color_hex(border_hex), LV_PART_INDICATOR); /* bar matches the card */
@@ -945,6 +948,30 @@ static char card_key_char(int code) {
 static void card_tapped(const char * card);
 static void visit_end(bool summary);
 
+/* ---- Card check ("is this card allowed?") ----
+ * One function type for the check, so the mock below and a real server call
+ * can be swapped with one line (card_api_check). The answer: authorized or not,
+ * and if not, why (err). A failed check never stops the person: the items are
+ * still checked out/in, and the error is saved with each scan. */
+typedef bool (*card_api_fn)(const char * card, char * err, size_t err_size);
+
+/* The one card the mock accepts: put your card's number here */
+#ifndef CARD_API_VALID_CARD
+#define CARD_API_VALID_CARD "0000000000"
+#endif
+
+/* MOCK: instant, offline. Your card is valid, every other card is not. */
+static bool mock_card_api(const char * card, char * err, size_t err_size) {
+    if (strcmp(card, CARD_API_VALID_CARD) == 0) { if (err_size) err[0] = '\0'; return true; }
+    snprintf(err, err_size, "invalid card");
+    return false;
+}
+
+/* REAL: later, a function with the same shape that asks the server (libcurl),
+ * e.g. returning false with err "no response" or "server error 500". Point
+ * card_api_check at it then; a network call should run off the UI thread. */
+static card_api_fn card_api_check = mock_card_api;
+
 static void card_done(void) {
     if (card_len == 0) return;
     card_buf[card_len] = '\0';
@@ -1046,9 +1073,9 @@ static void visit_render(void) {
     bool sh = lv_display_get_vertical_resolution(lv_display_get_default()) < K(400);
     bool portrait = lv_display_get_horizontal_resolution(lv_display_get_default()) <
                     lv_display_get_vertical_resolution(lv_display_get_default());
-    set_card_icon_color(visit_icon, st->accent_color_hex);
+    set_card_icon_color(visit_icon, visit_card_ok ? st->accent_color_hex : COLOR_ERR);
     lv_label_set_text_fmt(visit_who, "Card %s", visit_card);
-    lv_obj_set_style_text_color(visit_who, lv_color_hex(st->text_color_hex), 0);
+    lv_obj_set_style_text_color(visit_who, lv_color_hex(visit_card_ok ? st->text_color_hex : COLOR_ERR), 0);
     uint32_t sub_col = st->text_color_hex;
     lv_opa_t sub_opa = LV_OPA_60;
     const char * sub = "Scan items to take or return";
@@ -1056,6 +1083,13 @@ static void visit_render(void) {
     else if (serial_fd < 0) { sub = "Scanner disconnected. Type the code, or plug the scanner in."; sub_col = COLOR_ERR; sub_opa = LV_OPA_COVER; }
     else if (scanner_silent) { sub = "The scanner isn't responding. Type the code instead."; sub_col = COLOR_ERR; sub_opa = LV_OPA_COVER; }
     else if (touch_mode()) sub = last_scan_missed ? "No code was read. Tap here to try again." : "Tap here, then hold the code to the scanner";
+    char not_ok[96];
+    if (!visit_card_ok && kiosk_state != KIOSK_SCANNING && serial_fd >= 0 && !scanner_silent) {
+        snprintf(not_ok, sizeof(not_ok), LV_SYMBOL_WARNING " Not authorized: %s", visit_card_err);
+        sub = not_ok;                       /* items can still be scanned */
+        sub_col = COLOR_ERR;
+        sub_opa = LV_OPA_COVER;
+    }
     lv_label_set_text(visit_sub, sub);
     lv_obj_set_style_text_color(visit_sub, lv_color_hex(sub_col), 0);
     lv_obj_set_style_text_opa(visit_sub, sub_opa, 0);
@@ -1197,6 +1231,10 @@ static void card_tapped(const char * card) {
     card_first = summary_shown = false;
     visit_active = true;
     snprintf(visit_card, sizeof(visit_card), "%s", card);
+    visit_card_err[0] = '\0';
+    visit_card_ok = card_api_check(card, visit_card_err, sizeof(visit_card_err));
+    if (!visit_card_ok && !visit_card_err[0]) snprintf(visit_card_err, sizeof(visit_card_err), "not authorized");
+    SCANNER_LOG("[card] %s: %s\n", card, visit_card_ok ? "authorized" : visit_card_err);
     visit_n = visit_outs = visit_ins = 0;
     visit_last_tick = lv_tick_get();
     last_scan_missed = false;
@@ -1229,7 +1267,7 @@ static void visit_item(const char * code) {
         }
     } else {
         scan_result_t r;
-        scan_log_record(code, visit_card, &r);
+        scan_log_record(code, visit_card, visit_card_ok ? NULL : visit_card_err, &r);
         v.out_ms = r.out_ms;
         v.in_ms = r.in_ms;
         v.saved = r.saved;
@@ -1410,7 +1448,7 @@ static void show_scanned_code(const char * barcode_text) {
     stop_scan_timeout();          /* touch mode: the scanner stops by itself after a read */
     last_scan_missed = false;
     /* Check the item in or out (saved to SQLite, ~1 ms), then show what happened */
-    scan_log_record(barcode_text, NULL, &last_result);
+    scan_log_record(barcode_text, NULL, NULL, &last_result);
     kiosk_state = KIOSK_SCANNED;
     render_state();
     lv_refr_now(NULL);            /* draw it now */
